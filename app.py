@@ -1,10 +1,11 @@
-import os,sqlite3,io,csv,zipfile,base64,xml.etree.ElementTree as ET
+import os,sqlite3,io,csv,zipfile,base64,hashlib,time,xml.etree.ElementTree as ET
 from functools import wraps
 from datetime import datetime
 from pathlib import Path
 from cryptography import x509
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives.serialization import load_der_private_key
+from cryptography.fernet import Fernet,InvalidToken
 from flask import Flask,request,session,redirect,render_template,send_file,jsonify
 from datetime import date,datetime
 from werkzeug.security import generate_password_hash,check_password_hash
@@ -12,6 +13,20 @@ app=Flask(__name__);app.secret_key=os.getenv('CFDI_SECRET','change-me')
 BASE=Path(__file__).resolve().parent
 DB=str(BASE/'cfdi_auditor.db')
 CERT_DIR=BASE/'private_efirma';CERT_DIR.mkdir(exist_ok=True)
+EFIRMA_TTL=900
+def vault():
+ return Fernet(base64.urlsafe_b64encode(hashlib.sha256(os.getenv('CFDI_SECRET','change-me').encode()).digest()))
+def purge_efirma():
+ for p in CERT_DIR.glob('*.enc'):
+  try:
+   if time.time()-p.stat().st_mtime>EFIRMA_TTL: p.unlink()
+  except FileNotFoundError: pass
+def stored_efirma():
+ purge_efirma(); return CERT_DIR/'cert.cer.enc',CERT_DIR/'private.key.enc'
+def read_efirma():
+ cer,key=stored_efirma()
+ if not cer.exists() or not key.exists(): raise FileNotFoundError('La e.firma expiró por inactividad; vuelve a cargarla.')
+ return vault().decrypt(cer.read_bytes()),vault().decrypt(key.read_bytes())
 def db():
  c=sqlite3.connect(DB);c.row_factory=sqlite3.Row;return c
 def init():
@@ -36,7 +51,7 @@ def import_xml(data,source):
 def sat_client(password):
  from satcfdi.models import Signer
  from satcfdi.pacs.sat import SAT
- cer=(CERT_DIR/'cert.cer').read_bytes(); key=(CERT_DIR/'private.key').read_bytes()
+ cer,key=read_efirma()
  return SAT(signer=Signer.load(certificate=cer,key=key,password=password))
 def download_sat_packages(sat,status):
  total=0
@@ -48,7 +63,12 @@ def download_sat_packages(sat,status):
      import_xml(z.read(name),name);total+=1
  return total
 @app.before_request
-def ready(): init()
+def ready():
+ init(); purge_efirma()
+@app.after_request
+def security_headers(response):
+ response.headers['X-Content-Type-Options']='nosniff';response.headers['X-Frame-Options']='DENY';response.headers['Referrer-Policy']='same-origin';response.headers['Cache-Control']='no-store'
+ return response
 @app.route('/login',methods=['GET','POST'])
 def login():
  if request.method=='POST' and (u:=db().execute('SELECT * FROM users WHERE username=?',(request.form['username'],)).fetchone()) and check_password_hash(u['password'],request.form['password']): session['u']=u['username'];return redirect('/')
@@ -80,7 +100,11 @@ def home():
  if risk: sql+=' AND risk=?';params.append(risk)
  sql+=' ORDER BY fecha DESC'; rows=c.execute(sql,params).fetchall();stats=c.execute('SELECT COUNT(*) n,COALESCE(SUM(total),0) total,SUM(risk="Alto") high FROM invoices').fetchone();return render_template('dashboard.html',rows=rows,stats=stats,q=q,risk=risk)
 @app.get('/logout')
-def logout(): session.clear(); return redirect('/login')
+def logout():
+ for p in CERT_DIR.glob('*.enc'):
+  try:p.unlink()
+  except FileNotFoundError:pass
+ session.clear(); return redirect('/login')
 @app.route('/sat-download',methods=['GET','POST'])
 @auth
 def sat_download():
@@ -113,18 +137,20 @@ def sat_status():
 @auth
 def efirma():
  msg='';info='No se ha cargado un certificado.'
- if (CERT_DIR/'cert.cer').exists() and (CERT_DIR/'private.key').exists():
+ try:
+  cert_bytes,_=read_efirma()
   try:
-   cert=x509.load_der_x509_certificate((CERT_DIR/'cert.cer').read_bytes(),default_backend());subject=cert.subject.rfc4514_string();info=f'Certificado detectado · vence {cert.not_valid_after_utc.strftime("%Y-%m-%d")} · {subject}'
+   cert=x509.load_der_x509_certificate(cert_bytes,default_backend());subject=cert.subject.rfc4514_string();info=f'Certificado detectado · vence {cert.not_valid_after_utc.strftime("%Y-%m-%d")} · {subject}'
   except Exception: info='El certificado guardado no pudo leerse.'
+ except (FileNotFoundError,InvalidToken): pass
  if request.method=='POST':
   cer=request.files.get('cer');key=request.files.get('key');password=request.form.get('password','')
   if not cer or not key or not password: msg='Selecciona .cer, .key y contraseña.'
   else:
    try:
-    cert_bytes=cer.read(); key_bytes=key.read(); cert=x509.load_der_x509_certificate(cert_bytes,default_backend()); load_der_private_key(key_bytes,password.encode(),default_backend()); CERT_DIR.joinpath('cert.cer').write_bytes(cert_bytes); CERT_DIR.joinpath('private.key').write_bytes(key_bytes);msg='e.firma validada localmente. La contraseña no se guarda.'
+    cert_bytes=cer.read(); key_bytes=key.read(); cert=x509.load_der_x509_certificate(cert_bytes,default_backend()); load_der_private_key(key_bytes,password.encode(),default_backend()); enc=vault(); CERT_DIR.joinpath('cert.cer.enc').write_bytes(enc.encrypt(cert_bytes)); CERT_DIR.joinpath('private.key.enc').write_bytes(enc.encrypt(key_bytes));msg='e.firma validada localmente y cifrada. La contraseña no se guarda.'
    except Exception as e: msg=f'No se pudo validar el certificado: {e}'
- return render_template('efirma.html',msg=msg,info=info,stored=(CERT_DIR/'cert.cer').exists() and (CERT_DIR/'private.key').exists())
+ return render_template('efirma.html',msg=msg,info=info,stored=all(p.exists() for p in stored_efirma()))
 @app.route('/efos',methods=['GET','POST'])
 @auth
 def efos():
