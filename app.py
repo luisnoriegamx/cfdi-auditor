@@ -34,7 +34,7 @@ def init():
  for col in ('rfc_emisor','rfc_receptor','estado'):
   try: c.execute(f'ALTER TABLE invoices ADD COLUMN {col} TEXT DEFAULT ""')
   except sqlite3.OperationalError: pass
- c.execute('CREATE TABLE IF NOT EXISTS efos(rfc TEXT PRIMARY KEY,nombre TEXT)');c.execute('INSERT OR IGNORE INTO users VALUES(?,?)',('admin',generate_password_hash('admin123')));c.commit()
+ c.execute('CREATE TABLE IF NOT EXISTS efos(rfc TEXT PRIMARY KEY,nombre TEXT)');c.execute('CREATE TABLE IF NOT EXISTS sat_requests(id INTEGER PRIMARY KEY AUTOINCREMENT,folio TEXT,mode TEXT,start TEXT,end TEXT,state TEXT,created_at TEXT,updated_at TEXT)');c.execute('INSERT OR IGNORE INTO users VALUES(?,?)',('admin',generate_password_hash('admin123')));c.commit()
 def auth(f):
  @wraps(f)
  def w(*a,**k): return f(*a,**k) if session.get('u') else redirect('/login')
@@ -48,6 +48,14 @@ def import_xml(data,source):
   elif t=='Receptor': re=x.get('Nombre',x.get('Rfc',''));rr=x.get('Rfc','')
  if not uuid:return
  c=db();risk='Alto' if c.execute('SELECT 1 FROM efos WHERE rfc=?',(er,)).fetchone() else 'Normal';c.execute('INSERT OR REPLACE INTO invoices(uuid,fecha,emisor,receptor,rfc_emisor,rfc_receptor,total,risk,estado) VALUES(?,?,?,?,?,?,?,?,?)',(uuid,a.get('Fecha',''),em,re,er,rr,float(a.get('Total',0) or 0),risk,'Pendiente'));c.commit();c.close()
+def xml_payloads(upload):
+ data=upload.read();name=(upload.filename or '').lower()
+ if name.endswith('.zip'):
+  with zipfile.ZipFile(io.BytesIO(data)) as z:
+   for member in z.namelist():
+    if member.lower().endswith('.xml') and not member.endswith('/'):
+     yield z.read(member),member
+ elif name.endswith('.xml'): yield data,upload.filename
 def sat_client(password):
  from satcfdi.models import Signer
  from satcfdi.pacs.sat import SAT
@@ -79,20 +87,21 @@ def home():
  c=db()
  if request.method=='POST':
   for f in request.files.getlist('files'):
-   try:
-    r=ET.fromstring(f.read());a=r.attrib;uuid='';em='';re=''
-    for n in r.iter():
-     t=n.tag.rsplit('}',1)[-1];x=n.attrib
-     if t=='TimbreFiscalDigital':uuid=x.get('UUID','')
-     if t=='Emisor':em=x.get('Nombre',x.get('Rfc',''))
-     if t=='Receptor':re=x.get('Nombre',x.get('Rfc',''))
-    er=rr=''
-    for n in r.iter():
-     if n.tag.rsplit('}',1)[-1]=='Emisor': er=n.attrib.get('Rfc','')
-     if n.tag.rsplit('}',1)[-1]=='Receptor': rr=n.attrib.get('Rfc','')
-    risk='Alto' if c.execute('SELECT 1 FROM efos WHERE rfc=?',(er,)).fetchone() else 'Normal'
-    c.execute('INSERT OR REPLACE INTO invoices(uuid,fecha,emisor,receptor,rfc_emisor,rfc_receptor,total,risk,estado) VALUES(?,?,?,?,?,?,?,?,?)',(uuid,a.get('Fecha',''),em,re,er,rr,float(a.get('Total',0) or 0),risk,'Pendiente'))
-   except Exception: pass
+   for raw,source in xml_payloads(f):
+    try:
+     r=ET.fromstring(raw);a=r.attrib;uuid='';em='';re=''
+     for n in r.iter():
+      t=n.tag.rsplit('}',1)[-1];x=n.attrib
+      if t=='TimbreFiscalDigital':uuid=x.get('UUID','')
+      if t=='Emisor':em=x.get('Nombre',x.get('Rfc',''))
+      if t=='Receptor':re=x.get('Nombre',x.get('Rfc',''))
+     er=rr=''
+     for n in r.iter():
+      if n.tag.rsplit('}',1)[-1]=='Emisor': er=n.attrib.get('Rfc','')
+      if n.tag.rsplit('}',1)[-1]=='Receptor': rr=n.attrib.get('Rfc','')
+     risk='Alto' if c.execute('SELECT 1 FROM efos WHERE rfc=?',(er,)).fetchone() else 'Normal'
+     c.execute('INSERT OR REPLACE INTO invoices(uuid,fecha,emisor,receptor,rfc_emisor,rfc_receptor,total,risk,estado) VALUES(?,?,?,?,?,?,?,?,?)',(uuid,a.get('Fecha',''),em,re,er,rr,float(a.get('Total',0) or 0),risk,'Pendiente'))
+     except Exception: pass
   c.commit()
  q=request.args.get('q','').strip(); risk=request.args.get('risk','')
  sql='SELECT * FROM invoices WHERE 1=1'; params=[]
@@ -173,4 +182,13 @@ def payments(): return render_template('module.html',title='Complementos de pago
 @auth
 def export():
  s=io.StringIO();w=csv.writer(s);w.writerow(['UUID','Fecha','Emisor','Receptor','Total','Riesgo']);[w.writerow(tuple(r)) for r in db().execute('SELECT * FROM invoices')];return send_file(io.BytesIO(s.getvalue().encode()),as_attachment=True,download_name='cfdi.csv')
+@app.get('/export.xlsx')
+@auth
+def export_xlsx():
+ import xlsxwriter
+ out=io.BytesIO();book=xlsxwriter.Workbook(out,{'in_memory':True});sheet=book.add_worksheet('CFDI');headers=['UUID','Fecha','Emisor','Receptor','Total','Riesgo'];
+ for col,h in enumerate(headers): sheet.write(0,col,h)
+ for row,r in enumerate(db().execute('SELECT uuid,fecha,emisor,receptor,total,risk FROM invoices'),1):
+  for col,value in enumerate(r): sheet.write(row,col,value)
+ book.close();out.seek(0);return send_file(out,as_attachment=True,download_name='cfdi.xlsx',mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
 if __name__=='__main__':app.run('0.0.0.0',int(os.getenv('PORT','5000')))
