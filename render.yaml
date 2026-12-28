@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: cfdi-auditor
+    runtime: docker
+    plan: free
+    healthCheckPath: /login
+    envVars:
+      - key: CFDI_SECRET
+        generateValue: true
