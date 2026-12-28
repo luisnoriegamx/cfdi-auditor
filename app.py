@@ -1,4 +1,4 @@
-import os,sqlite3,io,csv,zipfile,base64,hashlib,time,xml.etree.ElementTree as ET
+import os,sqlite3,io,csv,zipfile,base64,hashlib,time,xml.etree.ElementTree as ET,requests
 from functools import wraps
 from datetime import datetime
 from pathlib import Path
@@ -12,6 +12,8 @@ from werkzeug.security import generate_password_hash,check_password_hash
 app=Flask(__name__);app.secret_key=os.getenv('CFDI_SECRET','change-me')
 BASE=Path(__file__).resolve().parent
 DB=str(BASE/'cfdi_auditor.db')
+SUPABASE_URL=os.getenv('SUPABASE_URL','https://sfeewhvdsxaurmwutjrr.supabase.co').rstrip('/')
+SUPABASE_KEY=os.getenv('SUPABASE_KEY','')
 CERT_DIR=BASE/'private_efirma';CERT_DIR.mkdir(exist_ok=True)
 EFIRMA_TTL=900
 def vault():
@@ -29,6 +31,18 @@ def read_efirma():
  return vault().decrypt(cer.read_bytes()),vault().decrypt(key.read_bytes())
 def db():
  c=sqlite3.connect(DB);c.row_factory=sqlite3.Row;return c
+def cloud_request(table,method='GET',payload=None,query=''):
+ if not SUPABASE_KEY:return []
+ r=requests.request(method,f'{SUPABASE_URL}/rest/v1/{table}{query}',headers={'apikey':SUPABASE_KEY,'Authorization':f'Bearer {SUPABASE_KEY}','Content-Type':'application/json','Prefer':'return=representation'},json=payload,timeout=15);r.raise_for_status();return r.json() if r.content else []
+def cloud_requests():
+ try:return [dict(r,start=r.get('start_date'),end=r.get('end_date')) for r in cloud_request('fiscalia_sat_requests',query='?select=*&order=created_at.desc&limit=50')]
+ except Exception:return []
+def cloud_save_request(folio,mode,start,end,state,created,updated):
+ try:cloud_request('fiscalia_sat_requests','POST',{'folio':folio,'mode':mode,'start_date':start,'end_date':end,'state':state,'created_at':created,'updated_at':updated})
+ except Exception:pass
+def cloud_update_request(folio,state,updated):
+ try:cloud_request('fiscalia_sat_requests','PATCH',{'state':state,'updated_at':updated},f'?folio=eq.{folio}')
+ except Exception:pass
 def init():
  c=db();c.execute('CREATE TABLE IF NOT EXISTS users(username TEXT PRIMARY KEY,password TEXT)');c.execute('CREATE TABLE IF NOT EXISTS invoices(uuid TEXT PRIMARY KEY,fecha TEXT,emisor TEXT,receptor TEXT,rfc_emisor TEXT DEFAULT "",rfc_receptor TEXT DEFAULT "",total REAL,risk TEXT,estado TEXT DEFAULT "Pendiente")');
  for col in ('rfc_emisor','rfc_receptor','estado'):
@@ -107,7 +121,7 @@ def home():
  sql='SELECT * FROM invoices WHERE 1=1'; params=[]
  if q: sql+=' AND (uuid LIKE ? OR emisor LIKE ? OR receptor LIKE ?)';params += [f'%{q}%']*3
  if risk: sql+=' AND risk=?';params.append(risk)
- sql+=' ORDER BY fecha DESC'; rows=c.execute(sql,params).fetchall();stats=c.execute('SELECT COUNT(*) n,COALESCE(SUM(total),0) total,SUM(risk="Alto") high FROM invoices').fetchone();requests=c.execute('SELECT * FROM sat_requests ORDER BY created_at DESC LIMIT 10').fetchall();efirma_ok=False
+ sql+=' ORDER BY fecha DESC'; rows=c.execute(sql,params).fetchall();stats=c.execute('SELECT COUNT(*) n,COALESCE(SUM(total),0) total,SUM(risk="Alto") high FROM invoices').fetchone();requests=cloud_requests() or c.execute('SELECT * FROM sat_requests ORDER BY created_at DESC LIMIT 10').fetchall();efirma_ok=False
  try: read_efirma(); efirma_ok=True
  except (FileNotFoundError,InvalidToken): pass
  return render_template('dashboard.html',rows=rows,stats=stats,q=q,risk=risk,requests=requests,efirma_ok=efirma_ok)
@@ -128,7 +142,7 @@ def sat_download():
    if mode=='issued': response=sat.recover_comprobante_emitted_request(fecha_inicial=start,fecha_final=end,rfc_emisor=sat.signer.rfc,tipo_solicitud=TipoDescargaMasivaTerceros.CFDI,estado_comprobante=EstadoComprobante.VIGENTE)
    else: response=sat.recover_comprobante_received_request(fecha_inicial=start,fecha_final=end,rfc_receptor=sat.signer.rfc,tipo_solicitud=TipoDescargaMasivaTerceros.CFDI,estado_comprobante=EstadoComprobante.VIGENTE)
    status=sat.recover_comprobante_status(response['IdSolicitud']); now=datetime.utcnow().isoformat(); state=status.get('EstadoSolicitud'); folio=response['IdSolicitud']
-   conn=db(); conn.execute('INSERT INTO sat_requests(folio,mode,start,end,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?)',(folio,mode,start.isoformat(),end.isoformat(),str(state),now,now)); conn.commit(); conn.close()
+   conn=db(); conn.execute('INSERT INTO sat_requests(folio,mode,start,end,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?)',(folio,mode,start.isoformat(),end.isoformat(),str(state),now,now)); conn.commit(); conn.close(); cloud_save_request(folio,mode,start.isoformat(),end.isoformat(),str(state),now,now)
    session['sat_last_request']=folio
    result=f"Solicitud creada: {folio} · Estado: {state}"
    if state==EstadoSolicitud.TERMINADA: result += f" · XML importados: {download_sat_packages(sat,status)}"
@@ -143,7 +157,7 @@ def sat_status():
   request_id=request.form.get('request_id','').strip(); password=request.form.get('password','')
   if not request_id or not password: return jsonify(ok=False,error='Folio y contraseña son obligatorios.'),400
   sat=sat_client(password); status=sat.recover_comprobante_status(request_id); state=status.get('EstadoSolicitud')
-  conn=db(); conn.execute('UPDATE sat_requests SET state=?,updated_at=? WHERE folio=?',(str(state),datetime.utcnow().isoformat(),request_id)); conn.commit(); conn.close()
+  updated=datetime.utcnow().isoformat(); conn=db(); conn.execute('UPDATE sat_requests SET state=?,updated_at=? WHERE folio=?',(str(state),updated,request_id)); conn.commit(); conn.close(); cloud_update_request(request_id,str(state),updated)
   payload={'ok':True,'state':state,'message':{1:'Aceptada',2:'En proceso',3:'Terminada',4:'Error',5:'Rechazada',6:'Vencida'}.get(state,str(state))}
   if state==EstadoSolicitud.TERMINADA: payload['imported']=download_sat_packages(sat,status)
   return jsonify(payload)
@@ -151,7 +165,7 @@ def sat_status():
 @app.get('/sat-history')
 @auth
 def sat_history():
- c=db(); requests=c.execute('SELECT * FROM sat_requests ORDER BY created_at DESC').fetchall(); return render_template('sat_history.html',requests=requests)
+ c=db(); requests=cloud_requests() or c.execute('SELECT * FROM sat_requests ORDER BY created_at DESC').fetchall(); return render_template('sat_history.html',requests=requests)
 @app.route('/efirma',methods=['GET','POST'])
 @auth
 def efirma():
