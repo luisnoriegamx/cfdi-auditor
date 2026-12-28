@@ -101,7 +101,7 @@ def home():
       if n.tag.rsplit('}',1)[-1]=='Receptor': rr=n.attrib.get('Rfc','')
      risk='Alto' if c.execute('SELECT 1 FROM efos WHERE rfc=?',(er,)).fetchone() else 'Normal'
      c.execute('INSERT OR REPLACE INTO invoices(uuid,fecha,emisor,receptor,rfc_emisor,rfc_receptor,total,risk,estado) VALUES(?,?,?,?,?,?,?,?,?)',(uuid,a.get('Fecha',''),em,re,er,rr,float(a.get('Total',0) or 0),risk,'Pendiente'))
-     except Exception: pass
+    except Exception: pass
   c.commit()
  q=request.args.get('q','').strip(); risk=request.args.get('risk','')
  sql='SELECT * FROM invoices WHERE 1=1'; params=[]
