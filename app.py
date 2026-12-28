@@ -107,7 +107,7 @@ def home():
  sql='SELECT * FROM invoices WHERE 1=1'; params=[]
  if q: sql+=' AND (uuid LIKE ? OR emisor LIKE ? OR receptor LIKE ?)';params += [f'%{q}%']*3
  if risk: sql+=' AND risk=?';params.append(risk)
- sql+=' ORDER BY fecha DESC'; rows=c.execute(sql,params).fetchall();stats=c.execute('SELECT COUNT(*) n,COALESCE(SUM(total),0) total,SUM(risk="Alto") high FROM invoices').fetchone();return render_template('dashboard.html',rows=rows,stats=stats,q=q,risk=risk)
+ sql+=' ORDER BY fecha DESC'; rows=c.execute(sql,params).fetchall();stats=c.execute('SELECT COUNT(*) n,COALESCE(SUM(total),0) total,SUM(risk="Alto") high FROM invoices').fetchone();requests=c.execute('SELECT * FROM sat_requests ORDER BY created_at DESC LIMIT 10').fetchall();return render_template('dashboard.html',rows=rows,stats=stats,q=q,risk=risk,requests=requests)
 @app.get('/logout')
 def logout():
  for p in CERT_DIR.glob('*.enc'):
@@ -128,6 +128,7 @@ def sat_download():
    if status.get('EstadoSolicitud')==EstadoSolicitud.TERMINADA: result += f" · XML importados: {download_sat_packages(sat,status)}"
    else: result += ' · La app consultará automáticamente hasta que termine.'
    session['sat_last_request']=response['IdSolicitud']
+   db().execute('INSERT INTO sat_requests(folio,mode,start,end,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?)',(response['IdSolicitud'],mode,start.isoformat(),end.isoformat(),str(status.get('EstadoSolicitud')),datetime.utcnow().isoformat(),datetime.utcnow().isoformat()));db().commit()
   except Exception as e: msg=f'Error SAT: {e}'
  return render_template('sat_download.html',msg=msg,result=result)
 @app.post('/sat-status')
