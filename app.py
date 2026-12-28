@@ -107,7 +107,10 @@ def home():
  sql='SELECT * FROM invoices WHERE 1=1'; params=[]
  if q: sql+=' AND (uuid LIKE ? OR emisor LIKE ? OR receptor LIKE ?)';params += [f'%{q}%']*3
  if risk: sql+=' AND risk=?';params.append(risk)
- sql+=' ORDER BY fecha DESC'; rows=c.execute(sql,params).fetchall();stats=c.execute('SELECT COUNT(*) n,COALESCE(SUM(total),0) total,SUM(risk="Alto") high FROM invoices').fetchone();requests=c.execute('SELECT * FROM sat_requests ORDER BY created_at DESC LIMIT 10').fetchall();return render_template('dashboard.html',rows=rows,stats=stats,q=q,risk=risk,requests=requests)
+ sql+=' ORDER BY fecha DESC'; rows=c.execute(sql,params).fetchall();stats=c.execute('SELECT COUNT(*) n,COALESCE(SUM(total),0) total,SUM(risk="Alto") high FROM invoices').fetchone();requests=c.execute('SELECT * FROM sat_requests ORDER BY created_at DESC LIMIT 10').fetchall();efirma_ok=False
+ try: read_efirma(); efirma_ok=True
+ except (FileNotFoundError,InvalidToken): pass
+ return render_template('dashboard.html',rows=rows,stats=stats,q=q,risk=risk,requests=requests,efirma_ok=efirma_ok)
 @app.get('/logout')
 def logout():
  for p in CERT_DIR.glob('*.enc'):
@@ -152,7 +155,7 @@ def sat_history():
 @app.route('/efirma',methods=['GET','POST'])
 @auth
 def efirma():
- msg='';info='No se ha cargado un certificado.'
+ msg='';info='No se ha cargado un certificado.'; next_url=request.args.get('next') or request.form.get('next')
  try:
   cert_bytes,_=read_efirma()
   try:
@@ -165,6 +168,7 @@ def efirma():
   else:
    try:
     cert_bytes=cer.read(); key_bytes=key.read(); cert=x509.load_der_x509_certificate(cert_bytes,default_backend()); load_der_private_key(key_bytes,password.encode(),default_backend()); enc=vault(); CERT_DIR.joinpath('cert.cer.enc').write_bytes(enc.encrypt(cert_bytes)); CERT_DIR.joinpath('private.key.enc').write_bytes(enc.encrypt(key_bytes));msg='e.firma validada localmente y cifrada. La contraseña no se guarda.'
+    if next_url == '/': return redirect('/')
    except Exception as e: msg=f'No se pudo validar el certificado: {e}'
  return render_template('efirma.html',msg=msg,info=info,stored=all(p.exists() for p in stored_efirma()))
 @app.route('/efos',methods=['GET','POST'])
