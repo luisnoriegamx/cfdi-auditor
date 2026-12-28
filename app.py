@@ -7,9 +7,9 @@ from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives.serialization import load_der_private_key
 from cryptography.fernet import Fernet,InvalidToken
 from flask import Flask,request,session,redirect,render_template,send_file,jsonify
-from datetime import date,datetime
+from datetime import date,datetime,timedelta
 from werkzeug.security import generate_password_hash,check_password_hash
-app=Flask(__name__);app.secret_key=os.getenv('CFDI_SECRET','change-me')
+app=Flask(__name__);app.secret_key=os.getenv('CFDI_SECRET','change-me');app.config['SESSION_PERMANENT']=True;app.config['PERMANENT_SESSION_LIFETIME']=timedelta(days=365);app.config['SESSION_REFRESH_EACH_REQUEST']=True
 BASE=Path(__file__).resolve().parent
 DB=str(BASE/'cfdi_auditor.db')
 SUPABASE_URL=os.getenv('SUPABASE_URL','https://sfeewhvdsxaurmwutjrr.supabase.co').rstrip('/')
@@ -87,6 +87,8 @@ def download_sat_packages(sat,status):
 @app.before_request
 def ready():
  init(); purge_efirma()
+ if session.get('u'):
+  session.permanent=True
 @app.after_request
 def security_headers(response):
  response.headers['X-Content-Type-Options']='nosniff';response.headers['X-Frame-Options']='DENY';response.headers['Referrer-Policy']='same-origin';response.headers['Cache-Control']='no-store'
