@@ -1,4 +1,4 @@
-import os,sqlite3,io,csv,xml.etree.ElementTree as ET
+import os,sqlite3,io,csv,zipfile,base64,xml.etree.ElementTree as ET
 from functools import wraps
 from datetime import datetime
 from pathlib import Path
@@ -6,6 +6,7 @@ from cryptography import x509
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives.serialization import load_der_private_key
 from flask import Flask,request,session,redirect,render_template,send_file
+from datetime import date,datetime
 from werkzeug.security import generate_password_hash,check_password_hash
 app=Flask(__name__);app.secret_key=os.getenv('CFDI_SECRET','change-me')
 BASE=Path(__file__).resolve().parent
@@ -23,6 +24,15 @@ def auth(f):
  @wraps(f)
  def w(*a,**k): return f(*a,**k) if session.get('u') else redirect('/login')
  return w
+def import_xml(data,source):
+ r=ET.fromstring(data);a=r.attrib;uuid='';em='';re='';er='';rr=''
+ for n in r.iter():
+  t=n.tag.rsplit('}',1)[-1];x=n.attrib
+  if t=='TimbreFiscalDigital': uuid=x.get('UUID','')
+  elif t=='Emisor': em=x.get('Nombre',x.get('Rfc',''));er=x.get('Rfc','')
+  elif t=='Receptor': re=x.get('Nombre',x.get('Rfc',''));rr=x.get('Rfc','')
+ if not uuid:return
+ c=db();risk='Alto' if c.execute('SELECT 1 FROM efos WHERE rfc=?',(er,)).fetchone() else 'Normal';c.execute('INSERT OR REPLACE INTO invoices(uuid,fecha,emisor,receptor,rfc_emisor,rfc_receptor,total,risk,estado) VALUES(?,?,?,?,?,?,?,?,?)',(uuid,a.get('Fecha',''),em,re,er,rr,float(a.get('Total',0) or 0),risk,'Pendiente'));c.commit();c.close()
 @app.before_request
 def ready(): init()
 @app.route('/login',methods=['GET','POST'])
@@ -57,6 +67,30 @@ def home():
  sql+=' ORDER BY fecha DESC'; rows=c.execute(sql,params).fetchall();stats=c.execute('SELECT COUNT(*) n,COALESCE(SUM(total),0) total,SUM(risk="Alto") high FROM invoices').fetchone();return render_template('dashboard.html',rows=rows,stats=stats,q=q,risk=risk)
 @app.get('/logout')
 def logout(): session.clear(); return redirect('/login')
+@app.route('/sat-download',methods=['GET','POST'])
+@auth
+def sat_download():
+ msg=''; result=''
+ if request.method=='POST':
+  try:
+   from satcfdi.models import Signer
+   from satcfdi.pacs.sat import SAT,TipoDescargaMasivaTerceros,EstadoSolicitud,EstadoComprobante
+   cer=(CERT_DIR/'cert.cer').read_bytes(); key=(CERT_DIR/'private.key').read_bytes(); password=request.form.get('password','')
+   signer=Signer.load(certificate=cer,key=key,password=password)
+   sat=SAT(signer=signer); start=date.fromisoformat(request.form['start']); end=date.fromisoformat(request.form['end']); mode=request.form.get('mode','received')
+   if mode=='issued': response=sat.recover_comprobante_emitted_request(fecha_inicial=start,fecha_final=end,rfc_emisor=sat.signer.rfc,tipo_solicitud=TipoDescargaMasivaTerceros.CFDI,estado_comprobante=EstadoComprobante.VIGENTE)
+   else: response=sat.recover_comprobante_received_request(fecha_inicial=start,fecha_final=end,rfc_receptor=sat.signer.rfc,tipo_solicitud=TipoDescargaMasivaTerceros.CFDI,estado_comprobante=EstadoComprobante.VIGENTE)
+   status=sat.recover_comprobante_status(response['IdSolicitud']); result=f"Solicitud creada: {response['IdSolicitud']} · Estado: {status.get('EstadoSolicitud')}"
+   if status.get('EstadoSolicitud')==EstadoSolicitud.TERMINADA:
+    total=0
+    for pid in status.get('IdsPaquetes',[]):
+     _, raw=sat.recover_comprobante_download(id_paquete=pid); data=base64.b64decode(raw)
+     with zipfile.ZipFile(io.BytesIO(data)) as z:
+      for name in z.namelist():
+       if name.lower().endswith('.xml'): import_xml(z.read(name),name); total+=1
+    result += f" · XML importados: {total}"
+  except Exception as e: msg=f'Error SAT: {e}'
+ return render_template('sat_download.html',msg=msg,result=result)
 @app.route('/efirma',methods=['GET','POST'])
 @auth
 def efirma():
