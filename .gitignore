@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.venv/
+cfdi_auditor.db
+private_efirma/
+.env
