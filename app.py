@@ -124,11 +124,12 @@ def sat_download():
    password=request.form.get('password',''); sat=sat_client(password); start=date.fromisoformat(request.form['start']); end=date.fromisoformat(request.form['end']); mode=request.form.get('mode','received')
    if mode=='issued': response=sat.recover_comprobante_emitted_request(fecha_inicial=start,fecha_final=end,rfc_emisor=sat.signer.rfc,tipo_solicitud=TipoDescargaMasivaTerceros.CFDI,estado_comprobante=EstadoComprobante.VIGENTE)
    else: response=sat.recover_comprobante_received_request(fecha_inicial=start,fecha_final=end,rfc_receptor=sat.signer.rfc,tipo_solicitud=TipoDescargaMasivaTerceros.CFDI,estado_comprobante=EstadoComprobante.VIGENTE)
-   status=sat.recover_comprobante_status(response['IdSolicitud']); result=f"Solicitud creada: {response['IdSolicitud']} · Estado: {status.get('EstadoSolicitud')}"
-   if status.get('EstadoSolicitud')==EstadoSolicitud.TERMINADA: result += f" · XML importados: {download_sat_packages(sat,status)}"
+   status=sat.recover_comprobante_status(response['IdSolicitud']); now=datetime.utcnow().isoformat(); state=status.get('EstadoSolicitud'); folio=response['IdSolicitud']
+   conn=db(); conn.execute('INSERT INTO sat_requests(folio,mode,start,end,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?)',(folio,mode,start.isoformat(),end.isoformat(),str(state),now,now)); conn.commit(); conn.close()
+   session['sat_last_request']=folio
+   result=f"Solicitud creada: {folio} · Estado: {state}"
+   if state==EstadoSolicitud.TERMINADA: result += f" · XML importados: {download_sat_packages(sat,status)}"
    else: result += ' · La app consultará automáticamente hasta que termine.'
-   session['sat_last_request']=response['IdSolicitud']
-   db().execute('INSERT INTO sat_requests(folio,mode,start,end,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?)',(response['IdSolicitud'],mode,start.isoformat(),end.isoformat(),str(status.get('EstadoSolicitud')),datetime.utcnow().isoformat(),datetime.utcnow().isoformat()));db().commit()
   except Exception as e: msg=f'Error SAT: {e}'
  return render_template('sat_download.html',msg=msg,result=result)
 @app.post('/sat-status')
@@ -139,10 +140,15 @@ def sat_status():
   request_id=request.form.get('request_id','').strip(); password=request.form.get('password','')
   if not request_id or not password: return jsonify(ok=False,error='Folio y contraseña son obligatorios.'),400
   sat=sat_client(password); status=sat.recover_comprobante_status(request_id); state=status.get('EstadoSolicitud')
+  conn=db(); conn.execute('UPDATE sat_requests SET state=?,updated_at=? WHERE folio=?',(str(state),datetime.utcnow().isoformat(),request_id)); conn.commit(); conn.close()
   payload={'ok':True,'state':state,'message':{1:'Aceptada',2:'En proceso',3:'Terminada',4:'Error',5:'Rechazada',6:'Vencida'}.get(state,str(state))}
   if state==EstadoSolicitud.TERMINADA: payload['imported']=download_sat_packages(sat,status)
   return jsonify(payload)
  except Exception as e: return jsonify(ok=False,error=str(e)),400
+@app.get('/sat-history')
+@auth
+def sat_history():
+ c=db(); requests=c.execute('SELECT * FROM sat_requests ORDER BY created_at DESC').fetchall(); return render_template('sat_history.html',requests=requests)
 @app.route('/efirma',methods=['GET','POST'])
 @auth
 def efirma():
