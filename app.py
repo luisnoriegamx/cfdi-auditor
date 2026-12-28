@@ -1,0 +1,150 @@
+import os,sqlite3,io,csv,zipfile,base64,xml.etree.ElementTree as ET
+from functools import wraps
+from datetime import datetime
+from pathlib import Path
+from cryptography import x509
+from cryptography.hazmat.backends import default_backend
+from cryptography.hazmat.primitives.serialization import load_der_private_key
+from flask import Flask,request,session,redirect,render_template,send_file,jsonify
+from datetime import date,datetime
+from werkzeug.security import generate_password_hash,check_password_hash
+app=Flask(__name__);app.secret_key=os.getenv('CFDI_SECRET','change-me')
+BASE=Path(__file__).resolve().parent
+DB=str(BASE/'cfdi_auditor.db')
+CERT_DIR=BASE/'private_efirma';CERT_DIR.mkdir(exist_ok=True)
+def db():
+ c=sqlite3.connect(DB);c.row_factory=sqlite3.Row;return c
+def init():
+ c=db();c.execute('CREATE TABLE IF NOT EXISTS users(username TEXT PRIMARY KEY,password TEXT)');c.execute('CREATE TABLE IF NOT EXISTS invoices(uuid TEXT PRIMARY KEY,fecha TEXT,emisor TEXT,receptor TEXT,rfc_emisor TEXT DEFAULT "",rfc_receptor TEXT DEFAULT "",total REAL,risk TEXT,estado TEXT DEFAULT "Pendiente")');
+ for col in ('rfc_emisor','rfc_receptor','estado'):
+  try: c.execute(f'ALTER TABLE invoices ADD COLUMN {col} TEXT DEFAULT ""')
+  except sqlite3.OperationalError: pass
+ c.execute('CREATE TABLE IF NOT EXISTS efos(rfc TEXT PRIMARY KEY,nombre TEXT)');c.execute('INSERT OR IGNORE INTO users VALUES(?,?)',('admin',generate_password_hash('admin123')));c.commit()
+def auth(f):
+ @wraps(f)
+ def w(*a,**k): return f(*a,**k) if session.get('u') else redirect('/login')
+ return w
+def import_xml(data,source):
+ r=ET.fromstring(data);a=r.attrib;uuid='';em='';re='';er='';rr=''
+ for n in r.iter():
+  t=n.tag.rsplit('}',1)[-1];x=n.attrib
+  if t=='TimbreFiscalDigital': uuid=x.get('UUID','')
+  elif t=='Emisor': em=x.get('Nombre',x.get('Rfc',''));er=x.get('Rfc','')
+  elif t=='Receptor': re=x.get('Nombre',x.get('Rfc',''));rr=x.get('Rfc','')
+ if not uuid:return
+ c=db();risk='Alto' if c.execute('SELECT 1 FROM efos WHERE rfc=?',(er,)).fetchone() else 'Normal';c.execute('INSERT OR REPLACE INTO invoices(uuid,fecha,emisor,receptor,rfc_emisor,rfc_receptor,total,risk,estado) VALUES(?,?,?,?,?,?,?,?,?)',(uuid,a.get('Fecha',''),em,re,er,rr,float(a.get('Total',0) or 0),risk,'Pendiente'));c.commit();c.close()
+def sat_client(password):
+ from satcfdi.models import Signer
+ from satcfdi.pacs.sat import SAT
+ cer=(CERT_DIR/'cert.cer').read_bytes(); key=(CERT_DIR/'private.key').read_bytes()
+ return SAT(signer=Signer.load(certificate=cer,key=key,password=password))
+def download_sat_packages(sat,status):
+ total=0
+ for pid in status.get('IdsPaquetes',[]):
+  _, raw=sat.recover_comprobante_download(id_paquete=pid);data=base64.b64decode(raw)
+  with zipfile.ZipFile(io.BytesIO(data)) as z:
+   for name in z.namelist():
+    if name.lower().endswith('.xml'):
+     import_xml(z.read(name),name);total+=1
+ return total
+@app.before_request
+def ready(): init()
+@app.route('/login',methods=['GET','POST'])
+def login():
+ if request.method=='POST' and (u:=db().execute('SELECT * FROM users WHERE username=?',(request.form['username'],)).fetchone()) and check_password_hash(u['password'],request.form['password']): session['u']=u['username'];return redirect('/')
+ return render_template('login.html')
+@app.route('/',methods=['GET','POST'])
+@auth
+def home():
+ c=db()
+ if request.method=='POST':
+  for f in request.files.getlist('files'):
+   try:
+    r=ET.fromstring(f.read());a=r.attrib;uuid='';em='';re=''
+    for n in r.iter():
+     t=n.tag.rsplit('}',1)[-1];x=n.attrib
+     if t=='TimbreFiscalDigital':uuid=x.get('UUID','')
+     if t=='Emisor':em=x.get('Nombre',x.get('Rfc',''))
+     if t=='Receptor':re=x.get('Nombre',x.get('Rfc',''))
+    er=rr=''
+    for n in r.iter():
+     if n.tag.rsplit('}',1)[-1]=='Emisor': er=n.attrib.get('Rfc','')
+     if n.tag.rsplit('}',1)[-1]=='Receptor': rr=n.attrib.get('Rfc','')
+    risk='Alto' if c.execute('SELECT 1 FROM efos WHERE rfc=?',(er,)).fetchone() else 'Normal'
+    c.execute('INSERT OR REPLACE INTO invoices(uuid,fecha,emisor,receptor,rfc_emisor,rfc_receptor,total,risk,estado) VALUES(?,?,?,?,?,?,?,?,?)',(uuid,a.get('Fecha',''),em,re,er,rr,float(a.get('Total',0) or 0),risk,'Pendiente'))
+   except Exception: pass
+  c.commit()
+ q=request.args.get('q','').strip(); risk=request.args.get('risk','')
+ sql='SELECT * FROM invoices WHERE 1=1'; params=[]
+ if q: sql+=' AND (uuid LIKE ? OR emisor LIKE ? OR receptor LIKE ?)';params += [f'%{q}%']*3
+ if risk: sql+=' AND risk=?';params.append(risk)
+ sql+=' ORDER BY fecha DESC'; rows=c.execute(sql,params).fetchall();stats=c.execute('SELECT COUNT(*) n,COALESCE(SUM(total),0) total,SUM(risk="Alto") high FROM invoices').fetchone();return render_template('dashboard.html',rows=rows,stats=stats,q=q,risk=risk)
+@app.get('/logout')
+def logout(): session.clear(); return redirect('/login')
+@app.route('/sat-download',methods=['GET','POST'])
+@auth
+def sat_download():
+ msg=''; result=''
+ if request.method=='POST':
+  try:
+   from satcfdi.pacs.sat import SAT,TipoDescargaMasivaTerceros,EstadoSolicitud,EstadoComprobante
+   password=request.form.get('password',''); sat=sat_client(password); start=date.fromisoformat(request.form['start']); end=date.fromisoformat(request.form['end']); mode=request.form.get('mode','received')
+   if mode=='issued': response=sat.recover_comprobante_emitted_request(fecha_inicial=start,fecha_final=end,rfc_emisor=sat.signer.rfc,tipo_solicitud=TipoDescargaMasivaTerceros.CFDI,estado_comprobante=EstadoComprobante.VIGENTE)
+   else: response=sat.recover_comprobante_received_request(fecha_inicial=start,fecha_final=end,rfc_receptor=sat.signer.rfc,tipo_solicitud=TipoDescargaMasivaTerceros.CFDI,estado_comprobante=EstadoComprobante.VIGENTE)
+   status=sat.recover_comprobante_status(response['IdSolicitud']); result=f"Solicitud creada: {response['IdSolicitud']} · Estado: {status.get('EstadoSolicitud')}"
+   if status.get('EstadoSolicitud')==EstadoSolicitud.TERMINADA: result += f" · XML importados: {download_sat_packages(sat,status)}"
+   else: result += ' · La app consultará automáticamente hasta que termine.'
+   session['sat_last_request']=response['IdSolicitud']
+  except Exception as e: msg=f'Error SAT: {e}'
+ return render_template('sat_download.html',msg=msg,result=result)
+@app.post('/sat-status')
+@auth
+def sat_status():
+ try:
+  from satcfdi.pacs.sat import EstadoSolicitud
+  request_id=request.form.get('request_id','').strip(); password=request.form.get('password','')
+  if not request_id or not password: return jsonify(ok=False,error='Folio y contraseña son obligatorios.'),400
+  sat=sat_client(password); status=sat.recover_comprobante_status(request_id); state=status.get('EstadoSolicitud')
+  payload={'ok':True,'state':state,'message':{1:'Aceptada',2:'En proceso',3:'Terminada',4:'Error',5:'Rechazada',6:'Vencida'}.get(state,str(state))}
+  if state==EstadoSolicitud.TERMINADA: payload['imported']=download_sat_packages(sat,status)
+  return jsonify(payload)
+ except Exception as e: return jsonify(ok=False,error=str(e)),400
+@app.route('/efirma',methods=['GET','POST'])
+@auth
+def efirma():
+ msg='';info='No se ha cargado un certificado.'
+ if (CERT_DIR/'cert.cer').exists() and (CERT_DIR/'private.key').exists():
+  try:
+   cert=x509.load_der_x509_certificate((CERT_DIR/'cert.cer').read_bytes(),default_backend());subject=cert.subject.rfc4514_string();info=f'Certificado detectado · vence {cert.not_valid_after_utc.strftime("%Y-%m-%d")} · {subject}'
+  except Exception: info='El certificado guardado no pudo leerse.'
+ if request.method=='POST':
+  cer=request.files.get('cer');key=request.files.get('key');password=request.form.get('password','')
+  if not cer or not key or not password: msg='Selecciona .cer, .key y contraseña.'
+  else:
+   try:
+    cert_bytes=cer.read(); key_bytes=key.read(); cert=x509.load_der_x509_certificate(cert_bytes,default_backend()); load_der_private_key(key_bytes,password.encode(),default_backend()); CERT_DIR.joinpath('cert.cer').write_bytes(cert_bytes); CERT_DIR.joinpath('private.key').write_bytes(key_bytes);msg='e.firma validada localmente. La contraseña no se guarda.'
+   except Exception as e: msg=f'No se pudo validar el certificado: {e}'
+ return render_template('efirma.html',msg=msg,info=info,stored=(CERT_DIR/'cert.cer').exists() and (CERT_DIR/'private.key').exists())
+@app.route('/efos',methods=['GET','POST'])
+@auth
+def efos():
+ c=db();msg=''
+ if request.method=='POST':
+  f=request.files.get('catalogo')
+  if f:
+   for line in f.stream.read().decode('utf-8-sig',errors='ignore').splitlines():
+    p=[x.strip() for x in line.replace(';',',').split(',')]
+    if p and p[0] and p[0].upper() not in ('RFC','R.F.C.'): c.execute('INSERT OR REPLACE INTO efos(rfc,nombre) VALUES(?,?)',(p[0],p[1] if len(p)>1 else ''))
+   c.commit();c.execute('UPDATE invoices SET risk="Alto" WHERE rfc_emisor IN (SELECT rfc FROM efos)');c.commit();msg='Catálogo EFOS importado y cruzado.'
+ return render_template('module.html',title='EFOS / 69-B',desc='Cruce de RFC contra catálogo importado.',msg=msg,rows=c.execute('SELECT i.* FROM invoices i JOIN efos e ON e.rfc=i.rfc_emisor').fetchall(),upload=True)
+@app.get('/cancellations')
+@auth
+def cancellations(): return render_template('module.html',title='Cancelaciones',desc='Comprobantes pendientes de validación oficial.',msg='La consulta SAT requiere e.firma.',rows=db().execute('SELECT * FROM invoices').fetchall(),upload=False)
+@app.get('/payments')
+@auth
+def payments(): return render_template('module.html',title='Complementos de pago',desc='Bandeja de complementos identificados.',msg='Carga XML tipo P para visualizar esta bandeja.',rows=db().execute('SELECT * FROM invoices').fetchall(),upload=False)
+@app.get('/export.csv')
+@auth
+def export():
+ s=io.StringIO();w=csv.writer(s);w.writerow(['UUID','Fecha','Emisor','Receptor','Total','Riesgo']);[w.writerow(tuple(r)) for r in db().execute('SELECT * FROM invoices')];return send_file(io.BytesIO(s.getvalue().encode()),as_attachment=True,download_name='cfdi.csv')
+if __name__=='__main__':app.run('0.0.0.0',int(os.getenv('PORT','5000')))
