@@ -49,6 +49,13 @@ def cloud_save_request(folio,mode,start,end,state,created,updated):
 def cloud_update_request(folio,state,updated):
  try:cloud_request('fiscalia_sat_requests','PATCH',{'state':state,'updated_at':updated},f'?folio=eq.{folio}')
  except Exception:pass
+def cloud_save_invoice(uuid,fecha,emisor,receptor,total,risk,estado,xml_content='',source=''):
+ if not SUPABASE_KEY:return
+ payload={'uuid':uuid,'fecha':fecha,'emisor':emisor,'receptor':receptor,'total':total,'risk':risk,'estado':estado,'xml_content':xml_content,'xml_source':source}
+ try: cloud_request('fiscalia_invoices','POST',payload)
+ except Exception:
+  try: cloud_request('fiscalia_invoices','POST',{k:v for k,v in payload.items() if k not in ('xml_content','xml_source')})
+  except Exception: pass
 def init():
  c=db();c.execute('CREATE TABLE IF NOT EXISTS users(username TEXT PRIMARY KEY,password TEXT)');c.execute('CREATE TABLE IF NOT EXISTS invoices(uuid TEXT PRIMARY KEY,fecha TEXT,emisor TEXT,receptor TEXT,rfc_emisor TEXT DEFAULT "",rfc_receptor TEXT DEFAULT "",total REAL,risk TEXT,estado TEXT DEFAULT "Pendiente")');
  for col in ('rfc_emisor','rfc_receptor','estado','xml_content','xml_source'):
@@ -67,7 +74,7 @@ def import_xml(data,source):
   elif t=='Emisor': em=x.get('Nombre',x.get('Rfc',''));er=x.get('Rfc','')
   elif t=='Receptor': re=x.get('Nombre',x.get('Rfc',''));rr=x.get('Rfc','')
  if not uuid:return
- c=db();risk='Alto' if c.execute('SELECT 1 FROM efos WHERE rfc=?',(er,)).fetchone() else 'Normal';c.execute('INSERT OR REPLACE INTO invoices(uuid,fecha,emisor,receptor,rfc_emisor,rfc_receptor,total,risk,estado,xml_content,xml_source) VALUES(?,?,?,?,?,?,?,?,?,?,?)',(uuid,a.get('Fecha',''),em,re,er,rr,float(a.get('Total',0) or 0),risk,'Pendiente',data.decode('utf-8','replace'),source));c.commit();c.close()
+ xml=data.decode('utf-8','replace'); total=float(a.get('Total',0) or 0); risk='Alto' if db().execute('SELECT 1 FROM efos WHERE rfc=?',(er,)).fetchone() else 'Normal'; c=db();c.execute('INSERT OR REPLACE INTO invoices(uuid,fecha,emisor,receptor,rfc_emisor,rfc_receptor,total,risk,estado,xml_content,xml_source) VALUES(?,?,?,?,?,?,?,?,?,?,?)',(uuid,a.get('Fecha',''),em,re,er,rr,total,risk,'Pendiente',xml,source));c.commit();c.close();cloud_save_invoice(uuid,a.get('Fecha',''),em,re,total,risk,'Pendiente',xml,source)
 def xml_payloads(upload):
  data=upload.read();name=(upload.filename or '').lower()
  if name.endswith('.zip'):
@@ -122,7 +129,7 @@ def home():
       if n.tag.rsplit('}',1)[-1]=='Emisor': er=n.attrib.get('Rfc','')
       if n.tag.rsplit('}',1)[-1]=='Receptor': rr=n.attrib.get('Rfc','')
      risk='Alto' if c.execute('SELECT 1 FROM efos WHERE rfc=?',(er,)).fetchone() else 'Normal'
-     c.execute('INSERT OR REPLACE INTO invoices(uuid,fecha,emisor,receptor,rfc_emisor,rfc_receptor,total,risk,estado,xml_content,xml_source) VALUES(?,?,?,?,?,?,?,?,?,?,?)',(uuid,a.get('Fecha',''),em,re,er,rr,float(a.get('Total',0) or 0),risk,'Pendiente',raw.decode('utf-8','replace'),source))
+     c.execute('INSERT OR REPLACE INTO invoices(uuid,fecha,emisor,receptor,rfc_emisor,rfc_receptor,total,risk,estado,xml_content,xml_source) VALUES(?,?,?,?,?,?,?,?,?,?,?)',(uuid,a.get('Fecha',''),em,re,er,rr,float(a.get('Total',0) or 0),risk,'Pendiente',raw.decode('utf-8','replace'),source)); cloud_save_invoice(uuid,a.get('Fecha',''),em,re,float(a.get('Total',0) or 0),risk,'Pendiente',raw.decode('utf-8','replace'),source)
     except Exception: pass
   c.commit()
  q=request.args.get('q','').strip(); risk=request.args.get('risk','')
