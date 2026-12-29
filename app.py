@@ -63,6 +63,11 @@ def init():
   try: c.execute(f'ALTER TABLE invoices ADD COLUMN {col} TEXT DEFAULT ""')
   except sqlite3.OperationalError: pass
  c.execute('CREATE TABLE IF NOT EXISTS efos(rfc TEXT PRIMARY KEY,nombre TEXT)');c.execute('CREATE TABLE IF NOT EXISTS sat_requests(id INTEGER PRIMARY KEY AUTOINCREMENT,folio TEXT,mode TEXT,start TEXT,end TEXT,state TEXT,created_at TEXT,updated_at TEXT)');c.execute('INSERT OR IGNORE INTO users VALUES(?,?)',('admin',generate_password_hash('admin123')));c.commit()
+ c.execute('CREATE TABLE IF NOT EXISTS audit_log(id INTEGER PRIMARY KEY AUTOINCREMENT,username TEXT,action TEXT,detail TEXT,created_at TEXT)');c.commit();c.close()
+def audit(action,detail=''):
+ try:
+  c=db();c.execute('INSERT INTO audit_log(username,action,detail,created_at) VALUES(?,?,?,?)',(session.get('u','system'),action,detail,datetime.utcnow().isoformat()));c.commit();c.close()
+ except Exception: pass
 def auth(f):
  @wraps(f)
  def w(*a,**k): return f(*a,**k) if session.get('u') else redirect('/login')
@@ -74,8 +79,11 @@ def import_xml(data,source):
   if t=='TimbreFiscalDigital': uuid=x.get('UUID','')
   elif t=='Emisor': em=x.get('Nombre',x.get('Rfc',''));er=x.get('Rfc','')
   elif t=='Receptor': re=x.get('Nombre',x.get('Rfc',''));rr=x.get('Rfc','')
- if not uuid:return
- xml=data.decode('utf-8','replace'); total=float(a.get('Total',0) or 0); risk='Alto' if db().execute('SELECT 1 FROM efos WHERE rfc=?',(er,)).fetchone() else 'Normal'; c=db();c.execute('INSERT OR REPLACE INTO invoices(uuid,fecha,emisor,receptor,rfc_emisor,rfc_receptor,total,risk,estado,xml_content,xml_source) VALUES(?,?,?,?,?,?,?,?,?,?,?)',(uuid,a.get('Fecha',''),em,re,er,rr,total,risk,'Pendiente',xml,source));c.commit();c.close();cloud_save_invoice(uuid,a.get('Fecha',''),em,re,total,risk,'Pendiente',xml,source)
+ if not uuid: raise ValueError('El XML no contiene UUID de Timbre Fiscal Digital')
+ total=float(a.get('Total',0) or 0); fecha=a.get('Fecha',''); xml=data.decode('utf-8','replace')
+ risk='Alto' if db().execute('SELECT 1 FROM efos WHERE rfc=?',(er,)).fetchone() else 'Normal'
+ c=db(); existed=c.execute('SELECT 1 FROM invoices WHERE uuid=?',(uuid,)).fetchone()
+ c.execute('INSERT OR REPLACE INTO invoices(uuid,fecha,emisor,receptor,rfc_emisor,rfc_receptor,total,risk,estado,xml_content,xml_source) VALUES(?,?,?,?,?,?,?,?,?,?,?)',(uuid,fecha,em,re,er,rr,total,risk,'Pendiente',xml,source));c.commit();c.close();cloud_save_invoice(uuid,fecha,em,re,total,risk,'Pendiente',xml,source);audit('xml_import',f'{uuid} | {source} | '+('duplicado actualizado' if existed else 'nuevo'))
 def xml_payloads(upload):
  data=upload.read();name=(upload.filename or '').lower()
  if name.endswith('.zip'):
@@ -217,6 +225,22 @@ def health():
  try: read_efirma(); result['efirma']=True
  except Exception: pass
  return jsonify(result)
+@app.get('/api/sat-requests')
+@auth
+def api_sat_requests():
+ rows=cloud_requests()
+ if not rows:
+  rows=[dict(r) for r in db().execute('SELECT * FROM sat_requests ORDER BY created_at DESC LIMIT 50')]
+ return jsonify({'ok':True,'requests':rows})
+@app.get('/api/invoices/<uuid>')
+@auth
+def api_invoice(uuid):
+ row=db().execute('SELECT uuid,fecha,emisor,receptor,rfc_emisor,rfc_receptor,total,risk,estado,xml_source FROM invoices WHERE uuid=?',(uuid,)).fetchone()
+ return jsonify(dict(row)) if row else (jsonify({'ok':False,'error':'CFDI no encontrado'}),404)
+@app.get('/audit-log')
+@auth
+def audit_log():
+ return render_template('module.html',title='Bitácora',desc='Registro de operaciones de la aplicación.',msg='',rows=db().execute('SELECT * FROM audit_log ORDER BY created_at DESC LIMIT 200').fetchall(),upload=False)
 @app.get('/xml/<uuid>')
 @auth
 def view_xml(uuid):
@@ -264,7 +288,7 @@ def payments(): return render_template('module.html',title='Complementos de pago
 @app.get('/export.csv')
 @auth
 def export():
- s=io.StringIO();w=csv.writer(s);w.writerow(['UUID','Fecha','Emisor','Receptor','Total','Riesgo']);[w.writerow(tuple(r)) for r in db().execute('SELECT * FROM invoices')];return send_file(io.BytesIO(s.getvalue().encode()),as_attachment=True,download_name='cfdi.csv')
+ s=io.StringIO();w=csv.writer(s);w.writerow(['UUID','Fecha','Emisor','Receptor','Total','Riesgo']);[w.writerow(tuple(r)) for r in db().execute('SELECT uuid,fecha,emisor,receptor,total,risk FROM invoices ORDER BY fecha DESC')];return send_file(io.BytesIO(s.getvalue().encode()),as_attachment=True,download_name='cfdi.csv',mimetype='text/csv')
 @app.get('/export.xlsx')
 @auth
 def export_xlsx():
