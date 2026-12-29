@@ -108,11 +108,18 @@ def sat_client(password):
 def download_sat_packages(sat,status):
  total=0
  for pid in status.get('IdsPaquetes',[]):
-  _, raw=sat.recover_comprobante_download(id_paquete=pid);data=base64.b64decode(raw)
-  with zipfile.ZipFile(io.BytesIO(data)) as z:
-   for name in z.namelist():
-    if name.lower().endswith('.xml'):
-     import_xml(z.read(name),name);total+=1
+  last=None
+  for attempt in range(3):
+   try:
+    _, raw=sat.recover_comprobante_download(id_paquete=pid);data=base64.b64decode(raw)
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+     for name in z.namelist():
+      if name.lower().endswith('.xml'):
+       import_xml(z.read(name),name);total+=1
+    last=None;break
+   except Exception as e:
+    last=str(e);time.sleep(2*(attempt+1))
+  if last: audit('sat_package_error',f'{pid}: {last}')
  return total
 def start_sat_monitor(request_id):
  with MONITORS_LOCK:
@@ -168,7 +175,7 @@ def home():
       if n.tag.rsplit('}',1)[-1]=='Emisor': er=n.attrib.get('Rfc','')
       if n.tag.rsplit('}',1)[-1]=='Receptor': rr=n.attrib.get('Rfc','')
      risk='Alto' if c.execute('SELECT 1 FROM efos WHERE rfc=?',(er,)).fetchone() else 'Normal'
-     c.execute('INSERT OR REPLACE INTO invoices(uuid,fecha,emisor,receptor,rfc_emisor,rfc_receptor,total,risk,estado,xml_content,xml_source) VALUES(?,?,?,?,?,?,?,?,?,?,?)',(uuid,a.get('Fecha',''),em,re,er,rr,float(a.get('Total',0) or 0),risk,'Pendiente',raw.decode('utf-8','replace'),source)); cloud_save_invoice(uuid,a.get('Fecha',''),em,re,float(a.get('Total',0) or 0),risk,'Pendiente',raw.decode('utf-8','replace'),source)
+     c.execute('INSERT OR REPLACE INTO invoices(uuid,fecha,emisor,receptor,rfc_emisor,rfc_receptor,total,risk,estado,xml_content,xml_source,company_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',(uuid,a.get('Fecha',''),em,re,er,rr,float(a.get('Total',0) or 0),risk,'Pendiente',raw.decode('utf-8','replace'),source,active_company_id())); cloud_save_invoice(uuid,a.get('Fecha',''),em,re,float(a.get('Total',0) or 0),risk,'Pendiente',raw.decode('utf-8','replace'),source)
     except Exception: pass
   c.commit()
  q=request.args.get('q','').strip(); risk=request.args.get('risk','')
