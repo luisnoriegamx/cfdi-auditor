@@ -40,7 +40,7 @@ def read_efirma():
  if not cer.exists() or not key.exists(): raise FileNotFoundError('La e.firma expiró por inactividad; vuelve a cargarla.')
  return vault().decrypt(cer.read_bytes()),vault().decrypt(key.read_bytes())
 def db():
- c=sqlite3.connect(DB);c.row_factory=sqlite3.Row;return c
+ c=sqlite3.connect(DB,timeout=20);c.execute('PRAGMA busy_timeout=20000');c.row_factory=sqlite3.Row;return c
 def cloud_request(table,method='GET',payload=None,query=''):
  if not SUPABASE_KEY:return []
  r=requests.request(method,f'{SUPABASE_URL}/rest/v1/{table}{query}',headers={'apikey':SUPABASE_KEY,'Authorization':f'Bearer {SUPABASE_KEY}','Content-Type':'application/json','Prefer':'return=representation'},json=payload,timeout=15);r.raise_for_status();return r.json() if r.content else []
@@ -69,7 +69,7 @@ def init():
   try: c.execute(f'ALTER TABLE invoices ADD COLUMN {col} TEXT DEFAULT ""')
   except sqlite3.OperationalError: pass
  c.execute('CREATE TABLE IF NOT EXISTS companies(id INTEGER PRIMARY KEY AUTOINCREMENT,username TEXT,name TEXT,rfc TEXT,created_at TEXT)');c.execute('INSERT OR IGNORE INTO companies(id,username,name,rfc,created_at) VALUES(1,?,?,?,?)',('admin','Empresa principal','',datetime.utcnow().isoformat()))
- c.execute('CREATE TABLE IF NOT EXISTS efos(rfc TEXT PRIMARY KEY,nombre TEXT,estatus TEXT DEFAULT "Definitivo",updated_at TEXT)');c.execute('CREATE TABLE IF NOT EXISTS complements(id INTEGER PRIMARY KEY AUTOINCREMENT,uuid TEXT,kind TEXT,version TEXT,related_uuid TEXT,amount REAL,company_id INTEGER DEFAULT 1)');c.execute('CREATE TABLE IF NOT EXISTS sat_requests(id INTEGER PRIMARY KEY AUTOINCREMENT,folio TEXT,mode TEXT,start TEXT,end TEXT,state TEXT,created_at TEXT,updated_at TEXT,company_id INTEGER DEFAULT 1,package_count INTEGER DEFAULT 0,downloaded_count INTEGER DEFAULT 0,last_error TEXT)');c.execute('INSERT OR IGNORE INTO users VALUES(?,?)',('admin',generate_password_hash('admin123')))
+ c.execute('CREATE TABLE IF NOT EXISTS efos(rfc TEXT PRIMARY KEY,nombre TEXT,estatus TEXT DEFAULT "Definitivo",updated_at TEXT)');c.execute('CREATE TABLE IF NOT EXISTS complements(id INTEGER PRIMARY KEY AUTOINCREMENT,uuid TEXT,kind TEXT,version TEXT,related_uuid TEXT,amount REAL,company_id INTEGER DEFAULT 1)');c.execute('CREATE TABLE IF NOT EXISTS sat_requests(id INTEGER PRIMARY KEY AUTOINCREMENT,folio TEXT,mode TEXT,start TEXT,end TEXT,state TEXT,created_at TEXT,updated_at TEXT,company_id INTEGER DEFAULT 1,package_count INTEGER DEFAULT 0,downloaded_count INTEGER DEFAULT 0,last_error TEXT)');c.execute('INSERT OR IGNORE INTO users(username,password,role) VALUES(?,?,?)',('admin',generate_password_hash('admin123'),'admin'))
  for table in ('invoices','sat_requests'):
   try:c.execute(f'ALTER TABLE {table} ADD COLUMN company_id INTEGER DEFAULT 1')
   except sqlite3.OperationalError:pass
