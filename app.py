@@ -120,6 +120,10 @@ def ready():
  init(); purge_efirma()
  if session.get('u'):
   session.permanent=True
+   try:
+    for row in db().execute("SELECT folio,state FROM sat_requests WHERE state IN ('1','2')"):
+     start_sat_monitor(row['folio'])
+   except Exception: pass
 @app.after_request
 def security_headers(response):
  response.headers['X-Content-Type-Options']='nosniff';response.headers['X-Frame-Options']='DENY';response.headers['Referrer-Policy']='same-origin';response.headers['Cache-Control']='no-store'
@@ -201,6 +205,18 @@ def sat_status():
 @auth
 def sat_history():
  c=db(); requests=cloud_requests() or c.execute('SELECT * FROM sat_requests ORDER BY created_at DESC').fetchall(); return render_template('sat_history.html',requests=requests)
+@app.get('/health')
+def health():
+ result={'ok':True,'service':'fiscalia','sat_library':False,'supabase':False,'efirma':False}
+ try:
+  import satcfdi; result['sat_library']=True
+ except Exception: pass
+ try:
+  result['supabase']=bool(SUPABASE_KEY and cloud_request('fiscalia_sat_requests',query='?select=folio&limit=1') is not None)
+ except Exception: pass
+ try: read_efirma(); result['efirma']=True
+ except Exception: pass
+ return jsonify(result)
 @app.get('/xml/<uuid>')
 @auth
 def view_xml(uuid):
