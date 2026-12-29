@@ -245,7 +245,14 @@ def home():
  sql='SELECT * FROM invoices WHERE company_id=?'; params=[active_company_id()]
  if q: sql+=' AND (uuid LIKE ? OR emisor LIKE ? OR receptor LIKE ?)';params += [f'%{q}%']*3
  if risk: sql+=' AND risk=?';params.append(risk)
- sql+=' ORDER BY fecha DESC'; rows=c.execute(sql,params).fetchall();stats=c.execute('SELECT COUNT(*) n,COALESCE(SUM(total),0) total,SUM(risk="Alto") high FROM invoices WHERE company_id=?',(active_company_id(),)).fetchone();requests=c.execute('SELECT * FROM sat_requests WHERE company_id=? ORDER BY created_at DESC LIMIT 10',(active_company_id(),)).fetchall();efirma_ok=False
+ sql+=' ORDER BY fecha DESC'; rows=c.execute(sql,params).fetchall();stats=c.execute('SELECT COUNT(*) n,COALESCE(SUM(total),0) total,SUM(risk="Alto") high FROM invoices WHERE company_id=?',(active_company_id(),)).fetchone();requests=c.execute('SELECT * FROM sat_requests WHERE company_id=? ORDER BY created_at DESC LIMIT 10',(active_company_id(),)).fetchall()
+ if not requests:
+  requests=[dict(r,start=r.get('start') or r.get('start_date',''),end=r.get('end') or r.get('end_date','')) for r in cloud_requests()]
+ if not rows:
+  try:
+   rows=cloud_request('fiscalia_invoices',query='?select=*&order=fecha.desc&limit=1000'); total=sum(float(r.get('total') or 0) for r in rows); high=sum(1 for r in rows if r.get('risk')=='Alto'); stats={'n':len(rows),'total':total,'high':high}
+  except Exception: pass
+ efirma_ok=False
  try: read_efirma(); efirma_ok=True
  except (FileNotFoundError,InvalidToken): pass
  return render_template('dashboard.html',rows=rows,stats=stats,q=q,risk=risk,requests=requests,efirma_ok=efirma_ok)
