@@ -47,6 +47,18 @@ def cloud_request(table,method='GET',payload=None,query=''):
 def cloud_requests():
  try:return [dict(r,start=r.get('start_date'),end=r.get('end_date')) for r in cloud_request('fiscalia_sat_requests',query='?select=*&order=created_at.desc&limit=50')]
  except Exception:return []
+def sync_cloud_history():
+ try:
+  c=db()
+  for r in cloud_requests():
+   if not r.get('folio'): continue
+   c.execute('INSERT OR IGNORE INTO sat_requests(folio,mode,start,end,state,created_at,updated_at,company_id) VALUES(?,?,?,?,?,?,?,?)',(r['folio'],r.get('mode','received'),r.get('start') or r.get('start_date',''),r.get('end') or r.get('end_date',''),str(r.get('state','')),r.get('created_at',''),r.get('updated_at',''),active_company_id()))
+  invoices=cloud_request('fiscalia_invoices',query='?select=*&order=fecha.desc&limit=1000')
+  for r in invoices:
+   if not r.get('uuid'): continue
+   c.execute('INSERT OR IGNORE INTO invoices(uuid,fecha,emisor,receptor,total,risk,estado,xml_content,xml_source,company_id) VALUES(?,?,?,?,?,?,?,?,?,?)',(r['uuid'],r.get('fecha',''),r.get('emisor',''),r.get('receptor',''),float(r.get('total') or 0),r.get('risk','Normal'),r.get('estado','Pendiente'),r.get('xml_content',''),r.get('xml_source','Supabase'),active_company_id()))
+  c.commit();c.close()
+ except Exception as e: audit('cloud_history_sync_error',str(e))
 def cloud_save_request(folio,mode,start,end,state,created,updated):
  try:cloud_request('fiscalia_sat_requests','POST',{'folio':folio,'mode':mode,'start_date':start,'end_date':end,'state':state,'created_at':created,'updated_at':updated})
  except Exception:pass
@@ -209,6 +221,7 @@ def login():
 @app.route('/',methods=['GET','POST'])
 @auth
 def home():
+ sync_cloud_history()
  c=db()
  if request.method=='POST':
   for f in request.files.getlist('files'):
@@ -399,7 +412,7 @@ def efirma():
   if not cer or not key or not password: msg='Selecciona .cer, .key y contraseña.'
   else:
    try:
-    cert_bytes=cer.read(); key_bytes=key.read(); cert=x509.load_der_x509_certificate(cert_bytes,default_backend()); load_der_private_key(key_bytes,password.encode(),default_backend()); enc=vault(); company_dir().joinpath('cert.cer.enc').write_bytes(enc.encrypt(cert_bytes)); company_dir().joinpath('private.key.enc').write_bytes(enc.encrypt(key_bytes)); stored_password().write_bytes(enc.encrypt(password.encode())); recover_existing_sat_requests(); msg='e.firma validada localmente y cifrada. Solicitudes anteriores recuperadas; la sesión queda activa hasta 15 minutos de inactividad.'
+    cert_bytes=cer.read(); key_bytes=key.read(); cert=x509.load_der_x509_certificate(cert_bytes,default_backend()); load_der_private_key(key_bytes,password.encode(),default_backend()); enc=vault(); company_dir().joinpath('cert.cer.enc').write_bytes(enc.encrypt(cert_bytes)); company_dir().joinpath('private.key.enc').write_bytes(enc.encrypt(key_bytes)); stored_password().write_bytes(enc.encrypt(password.encode())); sync_cloud_history(); recover_existing_sat_requests(); msg='e.firma validada localmente y cifrada. Solicitudes y CFDI anteriores recuperados; la sesión queda activa hasta 15 minutos de inactividad.'
     if next_url == '/': return redirect('/')
    except Exception as e: msg=f'No se pudo validar el certificado: {e}'
  return render_template('efirma.html',msg=msg,info=info,stored=all(p.exists() for p in stored_efirma()))
