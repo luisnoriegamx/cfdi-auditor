@@ -176,6 +176,18 @@ def start_sat_monitor(request_id):
   finally:
    with MONITORS_LOCK: MONITORS.discard(request_id)
  threading.Thread(target=worker,daemon=True,name='sat-monitor-'+request_id[:8]).start()
+def recover_existing_sat_requests():
+ try:
+  sat=sat_client(''); c=db(); rows=c.execute('SELECT folio FROM sat_requests WHERE company_id=? ORDER BY created_at DESC LIMIT 50',(active_company_id(),)).fetchall()
+  for row in rows:
+   folio=row['folio']
+   try:
+    status=sat.recover_comprobante_status(folio); state=status.get('EstadoSolicitud'); ids=status.get('IdsPaquetes',[]); updated=datetime.utcnow().isoformat(); c.execute('UPDATE sat_requests SET state=?,updated_at=?,package_ids=?,package_count=? WHERE folio=?',(str(state),updated,json.dumps(ids),len(ids),folio));
+    if state==3 and ids: build_sat_zip(sat,status,folio)
+    elif state in (1,2): start_sat_monitor(folio)
+   except Exception as e: audit('sat_recovery_error',f'{folio}: {e}')
+  c.commit(); c.close()
+ except Exception: pass
 @app.before_request
 def ready():
  init(); purge_efirma()
@@ -387,7 +399,7 @@ def efirma():
   if not cer or not key or not password: msg='Selecciona .cer, .key y contraseña.'
   else:
    try:
-    cert_bytes=cer.read(); key_bytes=key.read(); cert=x509.load_der_x509_certificate(cert_bytes,default_backend()); load_der_private_key(key_bytes,password.encode(),default_backend()); enc=vault(); company_dir().joinpath('cert.cer.enc').write_bytes(enc.encrypt(cert_bytes)); company_dir().joinpath('private.key.enc').write_bytes(enc.encrypt(key_bytes)); stored_password().write_bytes(enc.encrypt(password.encode()));msg='e.firma validada localmente y cifrada. La sesión queda activa hasta 15 minutos de inactividad.'
+    cert_bytes=cer.read(); key_bytes=key.read(); cert=x509.load_der_x509_certificate(cert_bytes,default_backend()); load_der_private_key(key_bytes,password.encode(),default_backend()); enc=vault(); company_dir().joinpath('cert.cer.enc').write_bytes(enc.encrypt(cert_bytes)); company_dir().joinpath('private.key.enc').write_bytes(enc.encrypt(key_bytes)); stored_password().write_bytes(enc.encrypt(password.encode())); recover_existing_sat_requests(); msg='e.firma validada localmente y cifrada. Solicitudes anteriores recuperadas; la sesión queda activa hasta 15 minutos de inactividad.'
     if next_url == '/': return redirect('/')
    except Exception as e: msg=f'No se pudo validar el certificado: {e}'
  return render_template('efirma.html',msg=msg,info=info,stored=all(p.exists() for p in stored_efirma()))
