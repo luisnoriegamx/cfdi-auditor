@@ -24,10 +24,13 @@ def purge_efirma():
   try:
    if time.time()-p.stat().st_mtime>EFIRMA_TTL: p.unlink()
   except FileNotFoundError: pass
+def active_company_id(): return int(session.get('company_id',1))
+def company_dir():
+ p=CERT_DIR/f'company_{active_company_id()}';p.mkdir(exist_ok=True);return p
 def stored_efirma():
- purge_efirma(); return CERT_DIR/'cert.cer.enc',CERT_DIR/'private.key.enc'
+ purge_efirma(); p=company_dir(); return p/'cert.cer.enc',p/'private.key.enc'
 def stored_password():
- purge_efirma(); return CERT_DIR/'efirma.password.enc'
+ purge_efirma(); return company_dir()/'efirma.password.enc'
 def read_efirma_password():
  p=stored_password()
  if not p.exists(): raise FileNotFoundError('La sesión de e.firma expiró; vuelve a validarla.')
@@ -62,7 +65,12 @@ def init():
  for col in ('rfc_emisor','rfc_receptor','estado','xml_content','xml_source'):
   try: c.execute(f'ALTER TABLE invoices ADD COLUMN {col} TEXT DEFAULT ""')
   except sqlite3.OperationalError: pass
- c.execute('CREATE TABLE IF NOT EXISTS efos(rfc TEXT PRIMARY KEY,nombre TEXT)');c.execute('CREATE TABLE IF NOT EXISTS sat_requests(id INTEGER PRIMARY KEY AUTOINCREMENT,folio TEXT,mode TEXT,start TEXT,end TEXT,state TEXT,created_at TEXT,updated_at TEXT)');c.execute('INSERT OR IGNORE INTO users VALUES(?,?)',('admin',generate_password_hash('admin123')));c.commit()
+ c.execute('CREATE TABLE IF NOT EXISTS companies(id INTEGER PRIMARY KEY AUTOINCREMENT,username TEXT,name TEXT,rfc TEXT,created_at TEXT)');c.execute('INSERT OR IGNORE INTO companies(id,username,name,rfc,created_at) VALUES(1,?,?,?,?)',('admin','Empresa principal','',datetime.utcnow().isoformat()))
+ c.execute('CREATE TABLE IF NOT EXISTS efos(rfc TEXT PRIMARY KEY,nombre TEXT)');c.execute('CREATE TABLE IF NOT EXISTS sat_requests(id INTEGER PRIMARY KEY AUTOINCREMENT,folio TEXT,mode TEXT,start TEXT,end TEXT,state TEXT,created_at TEXT,updated_at TEXT,company_id INTEGER DEFAULT 1,package_count INTEGER DEFAULT 0,downloaded_count INTEGER DEFAULT 0,last_error TEXT)');c.execute('INSERT OR IGNORE INTO users VALUES(?,?)',('admin',generate_password_hash('admin123')))
+ for table in ('invoices','sat_requests'):
+  try:c.execute(f'ALTER TABLE {table} ADD COLUMN company_id INTEGER DEFAULT 1')
+  except sqlite3.OperationalError:pass
+ c.commit()
  c.execute('CREATE TABLE IF NOT EXISTS audit_log(id INTEGER PRIMARY KEY AUTOINCREMENT,username TEXT,action TEXT,detail TEXT,created_at TEXT)');c.commit();c.close()
 def audit(action,detail=''):
  try:
@@ -83,7 +91,7 @@ def import_xml(data,source):
  total=float(a.get('Total',0) or 0); fecha=a.get('Fecha',''); xml=data.decode('utf-8','replace')
  risk='Alto' if db().execute('SELECT 1 FROM efos WHERE rfc=?',(er,)).fetchone() else 'Normal'
  c=db(); existed=c.execute('SELECT 1 FROM invoices WHERE uuid=?',(uuid,)).fetchone()
- c.execute('INSERT OR REPLACE INTO invoices(uuid,fecha,emisor,receptor,rfc_emisor,rfc_receptor,total,risk,estado,xml_content,xml_source) VALUES(?,?,?,?,?,?,?,?,?,?,?)',(uuid,fecha,em,re,er,rr,total,risk,'Pendiente',xml,source));c.commit();c.close();cloud_save_invoice(uuid,fecha,em,re,total,risk,'Pendiente',xml,source);audit('xml_import',f'{uuid} | {source} | '+('duplicado actualizado' if existed else 'nuevo'))
+ c.execute('INSERT OR REPLACE INTO invoices(uuid,fecha,emisor,receptor,rfc_emisor,rfc_receptor,total,risk,estado,xml_content,xml_source,company_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',(uuid,fecha,em,re,er,rr,total,risk,'Pendiente',xml,source,active_company_id()));c.commit();c.close();cloud_save_invoice(uuid,fecha,em,re,total,risk,'Pendiente',xml,source);audit('xml_import',f'{uuid} | {source} | '+('duplicado actualizado' if existed else 'nuevo'))
 def xml_payloads(upload):
  data=upload.read();name=(upload.filename or '').lower()
  if name.endswith('.zip'):
@@ -127,9 +135,10 @@ def start_sat_monitor(request_id):
 def ready():
  init(); purge_efirma()
  if session.get('u'):
+  if not session.get('company_id'): session['company_id']=1
   session.permanent=True
   try:
-   for row in db().execute("SELECT folio,state FROM sat_requests WHERE state IN ('1','2')"):
+   for row in db().execute("SELECT folio,state FROM sat_requests WHERE state IN ('1','2') AND company_id=?",(active_company_id(),)):
     start_sat_monitor(row['folio'])
   except Exception: pass
 @app.after_request
@@ -163,10 +172,10 @@ def home():
     except Exception: pass
   c.commit()
  q=request.args.get('q','').strip(); risk=request.args.get('risk','')
- sql='SELECT * FROM invoices WHERE 1=1'; params=[]
+ sql='SELECT * FROM invoices WHERE company_id=?'; params=[active_company_id()]
  if q: sql+=' AND (uuid LIKE ? OR emisor LIKE ? OR receptor LIKE ?)';params += [f'%{q}%']*3
  if risk: sql+=' AND risk=?';params.append(risk)
- sql+=' ORDER BY fecha DESC'; rows=c.execute(sql,params).fetchall();stats=c.execute('SELECT COUNT(*) n,COALESCE(SUM(total),0) total,SUM(risk="Alto") high FROM invoices').fetchone();requests=cloud_requests() or c.execute('SELECT * FROM sat_requests ORDER BY created_at DESC LIMIT 10').fetchall();efirma_ok=False
+ sql+=' ORDER BY fecha DESC'; rows=c.execute(sql,params).fetchall();stats=c.execute('SELECT COUNT(*) n,COALESCE(SUM(total),0) total,SUM(risk="Alto") high FROM invoices WHERE company_id=?',(active_company_id(),)).fetchone();requests=c.execute('SELECT * FROM sat_requests WHERE company_id=? ORDER BY created_at DESC LIMIT 10',(active_company_id(),)).fetchall();efirma_ok=False
  try: read_efirma(); efirma_ok=True
  except (FileNotFoundError,InvalidToken): pass
  return render_template('dashboard.html',rows=rows,stats=stats,q=q,risk=risk,requests=requests,efirma_ok=efirma_ok)
@@ -187,7 +196,7 @@ def sat_download():
    if mode=='issued': response=sat.recover_comprobante_emitted_request(fecha_inicial=start,fecha_final=end,rfc_emisor=sat.signer.rfc,tipo_solicitud=TipoDescargaMasivaTerceros.CFDI,estado_comprobante=EstadoComprobante.VIGENTE)
    else: response=sat.recover_comprobante_received_request(fecha_inicial=start,fecha_final=end,rfc_receptor=sat.signer.rfc,tipo_solicitud=TipoDescargaMasivaTerceros.CFDI,estado_comprobante=EstadoComprobante.VIGENTE)
    status=sat.recover_comprobante_status(response['IdSolicitud']); now=datetime.utcnow().isoformat(); state=status.get('EstadoSolicitud'); folio=response['IdSolicitud']
-   conn=db(); conn.execute('INSERT INTO sat_requests(folio,mode,start,end,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?)',(folio,mode,start.isoformat(),end.isoformat(),str(state),now,now)); conn.commit(); conn.close(); cloud_save_request(folio,mode,start.isoformat(),end.isoformat(),str(state),now,now)
+   conn=db(); conn.execute('INSERT INTO sat_requests(folio,mode,start,end,state,created_at,updated_at,company_id) VALUES(?,?,?,?,?,?,?,?)',(folio,mode,start.isoformat(),end.isoformat(),str(state),now,now,active_company_id())); conn.commit(); conn.close(); cloud_save_request(folio,mode,start.isoformat(),end.isoformat(),str(state),now,now)
    session['sat_last_request']=folio
    start_sat_monitor(folio)
    result=f"Solicitud creada: {folio} · Estado: {state}"
@@ -212,7 +221,7 @@ def sat_status():
 @app.get('/sat-history')
 @auth
 def sat_history():
- c=db(); requests=cloud_requests() or c.execute('SELECT * FROM sat_requests ORDER BY created_at DESC').fetchall(); return render_template('sat_history.html',requests=requests)
+ c=db(); requests=c.execute('SELECT * FROM sat_requests WHERE company_id=? ORDER BY created_at DESC',(active_company_id(),)).fetchall(); return render_template('sat_history.html',requests=requests)
 @app.get('/health')
 def health():
  result={'ok':True,'service':'fiscalia','sat_library':False,'supabase':False,'efirma':False}
@@ -225,6 +234,22 @@ def health():
  try: read_efirma(); result['efirma']=True
  except Exception: pass
  return jsonify(result)
+@app.route('/companies',methods=['GET','POST'])
+@auth
+def companies():
+ c=db();msg=''
+ if request.method=='POST':
+  name=request.form.get('name','').strip();rfc=request.form.get('rfc','').strip().upper()
+  if name and rfc:
+   c.execute('INSERT INTO companies(username,name,rfc,created_at) VALUES(?,?,?,?)',(session['u'],name,rfc,datetime.utcnow().isoformat()));c.commit();msg='Empresa agregada. Selecciónala para cargar su e.firma.'
+  else: msg='Captura nombre y RFC.'
+ rows=c.execute('SELECT * FROM companies WHERE username=? ORDER BY id',(session['u'],)).fetchall();return render_template('companies.html',companies=rows,active=active_company_id(),msg=msg)
+@app.post('/companies/select')
+@auth
+def select_company():
+ cid=int(request.form['company_id']);
+ if db().execute('SELECT 1 FROM companies WHERE id=? AND username=?',(cid,session['u'])).fetchone(): session['company_id']=cid
+ return redirect(request.form.get('next') or '/')
 @app.get('/api/sat-requests')
 @auth
 def api_sat_requests():
