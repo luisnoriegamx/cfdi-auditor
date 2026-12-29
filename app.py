@@ -246,7 +246,9 @@ def sat_download():
    if state==EstadoSolicitud.TERMINADA: result += f" · XML importados: {download_sat_packages(sat,status)}"
    else: result += ' · La app consultará automáticamente hasta que termine.'
   except Exception as e: msg=f'Error SAT: {e}'
- return render_template('sat_download.html',msg=msg,result=result)
+ html=render_template('sat_download.html',msg=msg,result=result)
+ html=html.replace("status.textContent=d.message+(d.state===3?' · XML importados: '+d.imported:'');", "status.textContent=d.message+(d.state===3?' · XML importados: '+d.imported:'');if(d.state===3&&d.download_url)window.location.href=d.download_url;")
+ return html
 @app.post('/api/sat/solicitar')
 @auth
 def api_sat_solicitar():
@@ -288,6 +290,10 @@ def sat_status():
   sat=sat_client(password); status=sat.recover_comprobante_status(request_id); state=status.get('EstadoSolicitud')
   updated=datetime.utcnow().isoformat(); conn=db(); conn.execute('UPDATE sat_requests SET state=?,updated_at=? WHERE folio=?',(str(state),updated,request_id)); conn.commit(); conn.close(); cloud_update_request(request_id,str(state),updated)
   payload={'ok':True,'state':state,'message':{1:'Aceptada',2:'En proceso',3:'Terminada',4:'Error',5:'Rechazada',6:'Vencida'}.get(state,str(state))}
+  if state==EstadoSolicitud.TERMINADA:
+   with SAT_ZIPS_LOCK: ready=request_id in SAT_ZIPS
+   if not ready: build_sat_zip(sat,status,request_id)
+   payload['download_url']='/api/sat/bajar/'+request_id
   if state==EstadoSolicitud.TERMINADA: payload['imported']=download_sat_packages(sat,status)
   elif state in (EstadoSolicitud.ACEPTADA,EstadoSolicitud.EN_PROCESO): start_sat_monitor(request_id)
   return jsonify(payload)
