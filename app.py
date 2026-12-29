@@ -120,10 +120,10 @@ def ready():
  init(); purge_efirma()
  if session.get('u'):
   session.permanent=True
-   try:
-    for row in db().execute("SELECT folio,state FROM sat_requests WHERE state IN ('1','2')"):
-     start_sat_monitor(row['folio'])
-   except Exception: pass
+  try:
+   for row in db().execute("SELECT folio,state FROM sat_requests WHERE state IN ('1','2')"):
+    start_sat_monitor(row['folio'])
+  except Exception: pass
 @app.after_request
 def security_headers(response):
  response.headers['X-Content-Type-Options']='nosniff';response.headers['X-Frame-Options']='DENY';response.headers['Referrer-Policy']='same-origin';response.headers['Cache-Control']='no-store'
