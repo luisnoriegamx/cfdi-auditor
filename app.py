@@ -66,9 +66,12 @@ def init():
   try: c.execute(f'ALTER TABLE invoices ADD COLUMN {col} TEXT DEFAULT ""')
   except sqlite3.OperationalError: pass
  c.execute('CREATE TABLE IF NOT EXISTS companies(id INTEGER PRIMARY KEY AUTOINCREMENT,username TEXT,name TEXT,rfc TEXT,created_at TEXT)');c.execute('INSERT OR IGNORE INTO companies(id,username,name,rfc,created_at) VALUES(1,?,?,?,?)',('admin','Empresa principal','',datetime.utcnow().isoformat()))
- c.execute('CREATE TABLE IF NOT EXISTS efos(rfc TEXT PRIMARY KEY,nombre TEXT)');c.execute('CREATE TABLE IF NOT EXISTS sat_requests(id INTEGER PRIMARY KEY AUTOINCREMENT,folio TEXT,mode TEXT,start TEXT,end TEXT,state TEXT,created_at TEXT,updated_at TEXT,company_id INTEGER DEFAULT 1,package_count INTEGER DEFAULT 0,downloaded_count INTEGER DEFAULT 0,last_error TEXT)');c.execute('INSERT OR IGNORE INTO users VALUES(?,?)',('admin',generate_password_hash('admin123')))
+ c.execute('CREATE TABLE IF NOT EXISTS efos(rfc TEXT PRIMARY KEY,nombre TEXT,estatus TEXT DEFAULT "Definitivo",updated_at TEXT)');c.execute('CREATE TABLE IF NOT EXISTS complements(id INTEGER PRIMARY KEY AUTOINCREMENT,uuid TEXT,kind TEXT,version TEXT,related_uuid TEXT,amount REAL,company_id INTEGER DEFAULT 1)');c.execute('CREATE TABLE IF NOT EXISTS sat_requests(id INTEGER PRIMARY KEY AUTOINCREMENT,folio TEXT,mode TEXT,start TEXT,end TEXT,state TEXT,created_at TEXT,updated_at TEXT,company_id INTEGER DEFAULT 1,package_count INTEGER DEFAULT 0,downloaded_count INTEGER DEFAULT 0,last_error TEXT)');c.execute('INSERT OR IGNORE INTO users VALUES(?,?)',('admin',generate_password_hash('admin123')))
  for table in ('invoices','sat_requests'):
   try:c.execute(f'ALTER TABLE {table} ADD COLUMN company_id INTEGER DEFAULT 1')
+  except sqlite3.OperationalError:pass
+ for col in ('estatus','updated_at'):
+  try:c.execute(f'ALTER TABLE efos ADD COLUMN {col} TEXT')
   except sqlite3.OperationalError:pass
  c.commit()
  c.execute('CREATE TABLE IF NOT EXISTS audit_log(id INTEGER PRIMARY KEY AUTOINCREMENT,username TEXT,action TEXT,detail TEXT,created_at TEXT)');c.commit();c.close()
@@ -97,7 +100,12 @@ def import_xml(data,source):
  validation='Con observaciones' if checks else 'Válido estructuralmente'
  risk='Alto' if db().execute('SELECT 1 FROM efos WHERE rfc=?',(er,)).fetchone() else 'Normal'
  c=db(); existed=c.execute('SELECT 1 FROM invoices WHERE uuid=?',(uuid,)).fetchone()
- c.execute('INSERT OR REPLACE INTO invoices(uuid,fecha,emisor,receptor,rfc_emisor,rfc_receptor,total,risk,estado,xml_content,xml_source,company_id,validation_status,validation_detail,sat_status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(uuid,fecha,em,re,er,rr,total,('Alto' if checks else risk),'Pendiente',xml,source,active_company_id(),validation,'; '.join(checks),'No consultado'));c.commit();c.close();cloud_save_invoice(uuid,fecha,em,re,total,risk,'Pendiente',xml,source);audit('xml_import',f'{uuid} | {source} | '+('duplicado actualizado' if existed else 'nuevo'))
+ c.execute('INSERT OR REPLACE INTO invoices(uuid,fecha,emisor,receptor,rfc_emisor,rfc_receptor,total,risk,estado,xml_content,xml_source,company_id,validation_status,validation_detail,sat_status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(uuid,fecha,em,re,er,rr,total,('Alto' if checks else risk),'Pendiente',xml,source,active_company_id(),validation,'; '.join(checks),'No consultado'))
+ for n in r.iter():
+  if n.tag.rsplit('}',1)[-1]=='Pago':
+   amount=float(n.attrib.get('Monto','0') or 0); rel=next((x.attrib.get('IdDocumento','') for x in r.iter() if x.tag.rsplit('}',1)[-1]=='DoctoRelacionado'),'')
+   c.execute('INSERT INTO complements(uuid,kind,version,related_uuid,amount,company_id) VALUES(?,?,?,?,?,?)',(uuid,'Pago',n.attrib.get('Version','2.0'),rel,amount,active_company_id()))
+ c.commit();c.close();cloud_save_invoice(uuid,fecha,em,re,total,risk,'Pendiente',xml,source);audit('xml_import',f'{uuid} | {source} | '+('duplicado actualizado' if existed else 'nuevo'))
 def xml_payloads(upload):
  data=upload.read();name=(upload.filename or '').lower()
  if name.endswith('.zip'):
@@ -308,15 +316,28 @@ def efirma():
 @app.route('/efos',methods=['GET','POST'])
 @auth
 def efos():
- c=db();msg=''
+ c=db();msg=request.args.get('msg','')
  if request.method=='POST':
   f=request.files.get('catalogo')
   if f:
    for line in f.stream.read().decode('utf-8-sig',errors='ignore').splitlines():
     p=[x.strip() for x in line.replace(';',',').split(',')]
-    if p and p[0] and p[0].upper() not in ('RFC','R.F.C.'): c.execute('INSERT OR REPLACE INTO efos(rfc,nombre) VALUES(?,?)',(p[0],p[1] if len(p)>1 else ''))
+     if p and p[0] and p[0].upper() not in ('RFC','R.F.C.'): c.execute('INSERT OR REPLACE INTO efos(rfc,nombre,estatus,updated_at) VALUES(?,?,?,?)',(p[0],p[1] if len(p)>1 else '','Definitivo',datetime.utcnow().isoformat()))
    c.commit();c.execute('UPDATE invoices SET risk="Alto" WHERE rfc_emisor IN (SELECT rfc FROM efos)');c.commit();msg='Catálogo EFOS importado y cruzado.'
  return render_template('module.html',title='EFOS / 69-B',desc='Cruce de RFC contra catálogo importado.',msg=msg,rows=c.execute('SELECT i.* FROM invoices i JOIN efos e ON e.rfc=i.rfc_emisor').fetchall(),upload=True)
+@app.post('/efos/sync')
+@auth
+def efos_sync():
+ url=os.getenv('EFOS_SOURCE_URL','').strip()
+ if not url:return redirect('/efos?msg=Configura EFOS_SOURCE_URL con la fuente oficial del SAT')
+ try:
+  raw=requests.get(url,timeout=30).content;c=db();count=0
+  for line in raw.decode('utf-8-sig',errors='ignore').splitlines():
+   p=[x.strip() for x in line.replace(';',',').split(',')]
+   if p and p[0] and p[0].upper() not in ('RFC','R.F.C.'):
+    c.execute('INSERT OR REPLACE INTO efos(rfc,nombre,estatus,updated_at) VALUES(?,?,?,?)',(p[0],p[1] if len(p)>1 else '','Definitivo',datetime.utcnow().isoformat()));count+=1
+  c.execute('UPDATE invoices SET risk="Alto" WHERE company_id=? AND rfc_emisor IN (SELECT rfc FROM efos)',(active_company_id(),));c.commit();audit('efos_sync',str(count));return redirect(f'/efos?msg=Catálogo actualizado: {count} RFC')
+ except Exception as e:return redirect('/efos?msg='+str(e))
 @app.route('/cancellations',methods=['GET','POST'])
 @auth
 def cancellations():
@@ -335,7 +356,7 @@ def cancellations():
  return render_template('cancellations.html',msg=msg,rows=rows)
 @app.get('/payments')
 @auth
-def payments(): return render_template('module.html',title='Complementos de pago',desc='Bandeja de complementos identificados.',msg='Carga XML tipo P para visualizar esta bandeja.',rows=db().execute('SELECT * FROM invoices').fetchall(),upload=False)
+def payments(): return render_template('payments.html',rows=db().execute('SELECT c.*,i.emisor,i.receptor FROM complements c LEFT JOIN invoices i ON i.uuid=c.uuid WHERE c.company_id=? ORDER BY c.id DESC',(active_company_id(),)).fetchall())
 @app.get('/export.csv')
 @auth
 def export():
