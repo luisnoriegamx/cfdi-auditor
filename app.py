@@ -69,7 +69,9 @@ def init():
   try: c.execute(f'ALTER TABLE invoices ADD COLUMN {col} TEXT DEFAULT ""')
   except sqlite3.OperationalError: pass
  c.execute('CREATE TABLE IF NOT EXISTS companies(id INTEGER PRIMARY KEY AUTOINCREMENT,username TEXT,name TEXT,rfc TEXT,created_at TEXT)');c.execute('INSERT OR IGNORE INTO companies(id,username,name,rfc,created_at) VALUES(1,?,?,?,?)',('admin','Empresa principal','',datetime.utcnow().isoformat()))
- c.execute('CREATE TABLE IF NOT EXISTS efos(rfc TEXT PRIMARY KEY,nombre TEXT,estatus TEXT DEFAULT "Definitivo",updated_at TEXT)');c.execute('CREATE TABLE IF NOT EXISTS complements(id INTEGER PRIMARY KEY AUTOINCREMENT,uuid TEXT,kind TEXT,version TEXT,related_uuid TEXT,amount REAL,company_id INTEGER DEFAULT 1)');c.execute('CREATE TABLE IF NOT EXISTS sat_requests(id INTEGER PRIMARY KEY AUTOINCREMENT,folio TEXT,mode TEXT,start TEXT,end TEXT,state TEXT,created_at TEXT,updated_at TEXT,company_id INTEGER DEFAULT 1,package_count INTEGER DEFAULT 0,downloaded_count INTEGER DEFAULT 0,last_error TEXT)');c.execute('INSERT OR IGNORE INTO users(username,password,role) VALUES(?,?,?)',('admin',generate_password_hash('admin123'),'admin'))
+ c.execute('CREATE TABLE IF NOT EXISTS efos(rfc TEXT PRIMARY KEY,nombre TEXT,estatus TEXT DEFAULT "Definitivo",updated_at TEXT)');c.execute('CREATE TABLE IF NOT EXISTS complements(id INTEGER PRIMARY KEY AUTOINCREMENT,uuid TEXT,kind TEXT,version TEXT,related_uuid TEXT,amount REAL,company_id INTEGER DEFAULT 1)');c.execute('CREATE TABLE IF NOT EXISTS sat_requests(id INTEGER PRIMARY KEY AUTOINCREMENT,folio TEXT,mode TEXT,start TEXT,end TEXT,state TEXT,created_at TEXT,updated_at TEXT,company_id INTEGER DEFAULT 1,package_count INTEGER DEFAULT 0,downloaded_count INTEGER DEFAULT 0,last_error TEXT,package_ids TEXT DEFAULT "")');c.execute('INSERT OR IGNORE INTO users(username,password,role) VALUES(?,?,?)',('admin',generate_password_hash('admin123'),'admin'))
+ try:c.execute('ALTER TABLE sat_requests ADD COLUMN package_ids TEXT DEFAULT ""')
+ except sqlite3.OperationalError:pass
  for table in ('invoices','sat_requests'):
   try:c.execute(f'ALTER TABLE {table} ADD COLUMN company_id INTEGER DEFAULT 1')
   except sqlite3.OperationalError:pass
@@ -166,7 +168,7 @@ def start_sat_monitor(request_id):
    from satcfdi.pacs.sat import EstadoSolicitud
    for _ in range(180):
     try:
-     sat=sat_client(''); status=sat.recover_comprobante_status(request_id); state=status.get('EstadoSolicitud'); updated=datetime.utcnow().isoformat(); conn=db(); conn.execute('UPDATE sat_requests SET state=?,updated_at=? WHERE folio=?',(str(state),updated,request_id)); conn.commit(); conn.close(); cloud_update_request(request_id,str(state),updated)
+     sat=sat_client(''); status=sat.recover_comprobante_status(request_id); state=status.get('EstadoSolicitud'); updated=datetime.utcnow().isoformat(); conn=db(); conn.execute('UPDATE sat_requests SET state=?,updated_at=?,package_ids=?,package_count=? WHERE folio=?',(str(state),updated,json.dumps(status.get('IdsPaquetes',[])),len(status.get('IdsPaquetes',[])),request_id)); conn.commit(); conn.close(); cloud_update_request(request_id,str(state),updated)
      if state==EstadoSolicitud.TERMINADA: download_sat_packages(sat,status); break
      if state in (EstadoSolicitud.ERROR,EstadoSolicitud.RECHAZADA,EstadoSolicitud.VENCIDA): break
     except Exception: pass
@@ -267,7 +269,7 @@ def api_sat_status(request_id):
   from satcfdi.pacs.sat import EstadoSolicitud
   sat=sat_client(''); status=sat.recover_comprobante_status(request_id); state=status.get('EstadoSolicitud'); updated=datetime.utcnow().isoformat(); c=db(); row=c.execute('SELECT 1 FROM sat_requests WHERE folio=? AND company_id=?',(request_id,active_company_id())).fetchone();
   if not row:return jsonify(ok=False,mensaje='Solicitud no pertenece a la empresa activa'),404
-  c.execute('UPDATE sat_requests SET state=?,updated_at=? WHERE folio=?',(str(state),updated,request_id)); c.commit(); c.close(); cloud_update_request(request_id,str(state),updated); payload={'ok':True,'estado':{1:'ACEPTADA',2:'EN_PROCESO',3:'TERMINADA',4:'ERROR',5:'RECHAZADA',6:'VENCIDA'}.get(state,str(state)),'mensaje':'Estado consultado'}
+  c.execute('UPDATE sat_requests SET state=?,updated_at=?,package_ids=?,package_count=? WHERE folio=?',(str(state),updated,json.dumps(status.get('IdsPaquetes',[])),len(status.get('IdsPaquetes',[])),request_id)); c.commit(); c.close(); cloud_update_request(request_id,str(state),updated); payload={'ok':True,'estado':{1:'ACEPTADA',2:'EN_PROCESO',3:'TERMINADA',4:'ERROR',5:'RECHAZADA',6:'VENCIDA'}.get(state,str(state)),'mensaje':'Estado recuperado del SAT; no se creó una solicitud nueva.'}
   if state==EstadoSolicitud.TERMINADA:
    with SAT_ZIPS_LOCK: ready=request_id in SAT_ZIPS
    if not ready: payload['total_cfdis']=build_sat_zip(sat,status,request_id)
