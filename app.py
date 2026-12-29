@@ -25,6 +25,12 @@ def purge_efirma():
   except FileNotFoundError: pass
 def stored_efirma():
  purge_efirma(); return CERT_DIR/'cert.cer.enc',CERT_DIR/'private.key.enc'
+def stored_password():
+ purge_efirma(); return CERT_DIR/'efirma.password.enc'
+def read_efirma_password():
+ p=stored_password()
+ if not p.exists(): raise FileNotFoundError('La sesión de e.firma expiró; vuelve a validarla.')
+ return vault().decrypt(p.read_bytes()).decode()
 def read_efirma():
  cer,key=stored_efirma()
  if not cer.exists() or not key.exists(): raise FileNotFoundError('La e.firma expiró por inactividad; vuelve a cargarla.')
@@ -73,7 +79,7 @@ def xml_payloads(upload):
 def sat_client(password):
  from satcfdi.models import Signer
  from satcfdi.pacs.sat import SAT
- cer,key=read_efirma()
+ cer,key=read_efirma(); password=password or read_efirma_password()
  return SAT(signer=Signer.load(certificate=cer,key=key,password=password))
 def download_sat_packages(sat,status):
  total=0
@@ -157,7 +163,7 @@ def sat_status():
  try:
   from satcfdi.pacs.sat import EstadoSolicitud
   request_id=request.form.get('request_id','').strip(); password=request.form.get('password','')
-  if not request_id or not password: return jsonify(ok=False,error='Folio y contraseña son obligatorios.'),400
+  if not request_id: return jsonify(ok=False,error='El folio es obligatorio.'),400
   sat=sat_client(password); status=sat.recover_comprobante_status(request_id); state=status.get('EstadoSolicitud')
   updated=datetime.utcnow().isoformat(); conn=db(); conn.execute('UPDATE sat_requests SET state=?,updated_at=? WHERE folio=?',(str(state),updated,request_id)); conn.commit(); conn.close(); cloud_update_request(request_id,str(state),updated)
   payload={'ok':True,'state':state,'message':{1:'Aceptada',2:'En proceso',3:'Terminada',4:'Error',5:'Rechazada',6:'Vencida'}.get(state,str(state))}
@@ -190,7 +196,7 @@ def efirma():
   if not cer or not key or not password: msg='Selecciona .cer, .key y contraseña.'
   else:
    try:
-    cert_bytes=cer.read(); key_bytes=key.read(); cert=x509.load_der_x509_certificate(cert_bytes,default_backend()); load_der_private_key(key_bytes,password.encode(),default_backend()); enc=vault(); CERT_DIR.joinpath('cert.cer.enc').write_bytes(enc.encrypt(cert_bytes)); CERT_DIR.joinpath('private.key.enc').write_bytes(enc.encrypt(key_bytes));msg='e.firma validada localmente y cifrada. La contraseña no se guarda.'
+    cert_bytes=cer.read(); key_bytes=key.read(); cert=x509.load_der_x509_certificate(cert_bytes,default_backend()); load_der_private_key(key_bytes,password.encode(),default_backend()); enc=vault(); CERT_DIR.joinpath('cert.cer.enc').write_bytes(enc.encrypt(cert_bytes)); CERT_DIR.joinpath('private.key.enc').write_bytes(enc.encrypt(key_bytes)); stored_password().write_bytes(enc.encrypt(password.encode()));msg='e.firma validada localmente y cifrada. La sesión queda activa hasta 15 minutos de inactividad.'
     if next_url == '/': return redirect('/')
    except Exception as e: msg=f'No se pudo validar el certificado: {e}'
  return render_template('efirma.html',msg=msg,info=info,stored=all(p.exists() for p in stored_efirma()))
