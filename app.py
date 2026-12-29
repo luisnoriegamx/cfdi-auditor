@@ -16,7 +16,7 @@ SUPABASE_URL=os.getenv('SUPABASE_URL','https://sfeewhvdsxaurmwutjrr.supabase.co'
 SUPABASE_KEY=os.getenv('SUPABASE_KEY','')
 CERT_DIR=BASE/'private_efirma';CERT_DIR.mkdir(exist_ok=True)
 EFIRMA_TTL=900
-MONITORS=set(); MONITORS_LOCK=threading.Lock()
+MONITORS=set(); MONITORS_LOCK=threading.Lock(); SAT_ZIPS={}; SAT_ZIPS_LOCK=threading.Lock()
 def vault():
  return Fernet(base64.urlsafe_b64encode(hashlib.sha256(os.getenv('CFDI_SECRET','change-me').encode()).digest()))
 def purge_efirma():
@@ -144,6 +144,19 @@ def download_sat_packages(sat,status):
     last=str(e);time.sleep(2*(attempt+1))
   if last: audit('sat_package_error',f'{pid}: {last}')
  return total
+def build_sat_zip(sat,status,request_id):
+ out=io.BytesIO()
+ with zipfile.ZipFile(out,'w',zipfile.ZIP_DEFLATED) as master:
+  seen=set()
+  for pid in status.get('IdsPaquetes',[]):
+   _,raw=sat.recover_comprobante_download(id_paquete=pid); data=base64.b64decode(raw)
+   with zipfile.ZipFile(io.BytesIO(data)) as source:
+    for name in source.namelist():
+     if name.lower().endswith('.xml') and name not in seen:
+      master.writestr(name,source.read(name)); seen.add(name)
+ out.seek(0)
+ with SAT_ZIPS_LOCK: SAT_ZIPS[request_id]=out.getvalue()
+ return len(seen)
 def start_sat_monitor(request_id):
  with MONITORS_LOCK:
   if request_id in MONITORS:return
@@ -234,6 +247,37 @@ def sat_download():
    else: result += ' · La app consultará automáticamente hasta que termine.'
   except Exception as e: msg=f'Error SAT: {e}'
  return render_template('sat_download.html',msg=msg,result=result)
+@app.post('/api/sat/solicitar')
+@auth
+def api_sat_solicitar():
+ try:
+  from satcfdi.pacs.sat import TipoDescargaMasivaTerceros,EstadoComprobante
+  data=request.get_json(silent=True) or {}; start=date.fromisoformat(data['fecha_inicio']); end=date.fromisoformat(data['fecha_fin']); mode=data.get('tipo','received'); sat=sat_client(data.get('password',''))
+  if mode=='issued': response=sat.recover_comprobante_emitted_request(fecha_inicial=start,fecha_final=end,rfc_emisor=sat.signer.rfc,tipo_solicitud=TipoDescargaMasivaTerceros.CFDI,estado_comprobante=EstadoComprobante.VIGENTE)
+  else: response=sat.recover_comprobante_received_request(fecha_inicial=start,fecha_final=end,rfc_receptor=sat.signer.rfc,tipo_solicitud=TipoDescargaMasivaTerceros.CFDI,estado_comprobante=EstadoComprobante.VIGENTE)
+  folio=response['IdSolicitud']; state=sat.recover_comprobante_status(folio).get('EstadoSolicitud'); now=datetime.utcnow().isoformat(); c=db(); c.execute('INSERT INTO sat_requests(folio,mode,start,end,state,created_at,updated_at,company_id) VALUES(?,?,?,?,?,?,?,?)',(folio,mode,start.isoformat(),end.isoformat(),str(state),now,now,active_company_id())); c.commit(); c.close(); cloud_save_request(folio,mode,start.isoformat(),end.isoformat(),str(state),now,now); start_sat_monitor(folio)
+  return jsonify(ok=True,id_solicitud=folio,estado=str(state))
+ except Exception as e: return jsonify(ok=False,mensaje=str(e)),400
+@app.get('/api/sat/status/<request_id>')
+@auth
+def api_sat_status(request_id):
+ try:
+  from satcfdi.pacs.sat import EstadoSolicitud
+  sat=sat_client(''); status=sat.recover_comprobante_status(request_id); state=status.get('EstadoSolicitud'); updated=datetime.utcnow().isoformat(); c=db(); row=c.execute('SELECT 1 FROM sat_requests WHERE folio=? AND company_id=?',(request_id,active_company_id())).fetchone();
+  if not row:return jsonify(ok=False,mensaje='Solicitud no pertenece a la empresa activa'),404
+  c.execute('UPDATE sat_requests SET state=?,updated_at=? WHERE folio=?',(str(state),updated,request_id)); c.commit(); c.close(); cloud_update_request(request_id,str(state),updated); payload={'ok':True,'estado':{1:'ACEPTADA',2:'EN_PROCESO',3:'TERMINADA',4:'ERROR',5:'RECHAZADA',6:'VENCIDA'}.get(state,str(state)),'mensaje':'Estado consultado'}
+  if state==EstadoSolicitud.TERMINADA:
+   with SAT_ZIPS_LOCK: ready=request_id in SAT_ZIPS
+   if not ready: payload['total_cfdis']=build_sat_zip(sat,status,request_id)
+   payload['download_url']='/api/sat/bajar/'+request_id
+  return jsonify(payload)
+ except Exception as e:return jsonify(ok=False,mensaje=str(e)),400
+@app.get('/api/sat/bajar/<request_id>')
+@auth
+def api_sat_bajar(request_id):
+ with SAT_ZIPS_LOCK: data=SAT_ZIPS.get(request_id)
+ if not data:return jsonify(ok=False,mensaje='El paquete todavía no está listo'),409
+ return send_file(io.BytesIO(data),mimetype='application/zip',as_attachment=True,download_name=f'XML_{request_id}.zip')
 @app.post('/sat-status')
 @auth
 def sat_status():
