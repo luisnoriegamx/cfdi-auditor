@@ -335,7 +335,7 @@ def efirma():
   if not cer or not key or not password: msg='Selecciona .cer, .key y contraseña.'
   else:
    try:
-    cert_bytes=cer.read(); key_bytes=key.read(); cert=x509.load_der_x509_certificate(cert_bytes,default_backend()); load_der_private_key(key_bytes,password.encode(),default_backend()); enc=vault(); CERT_DIR.joinpath('cert.cer.enc').write_bytes(enc.encrypt(cert_bytes)); CERT_DIR.joinpath('private.key.enc').write_bytes(enc.encrypt(key_bytes)); stored_password().write_bytes(enc.encrypt(password.encode()));msg='e.firma validada localmente y cifrada. La sesión queda activa hasta 15 minutos de inactividad.'
+    cert_bytes=cer.read(); key_bytes=key.read(); cert=x509.load_der_x509_certificate(cert_bytes,default_backend()); load_der_private_key(key_bytes,password.encode(),default_backend()); enc=vault(); company_dir().joinpath('cert.cer.enc').write_bytes(enc.encrypt(cert_bytes)); company_dir().joinpath('private.key.enc').write_bytes(enc.encrypt(key_bytes)); stored_password().write_bytes(enc.encrypt(password.encode()));msg='e.firma validada localmente y cifrada. La sesión queda activa hasta 15 minutos de inactividad.'
     if next_url == '/': return redirect('/')
    except Exception as e: msg=f'No se pudo validar el certificado: {e}'
  return render_template('efirma.html',msg=msg,info=info,stored=all(p.exists() for p in stored_efirma()))
