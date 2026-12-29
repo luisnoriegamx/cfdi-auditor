@@ -62,7 +62,7 @@ def cloud_save_invoice(uuid,fecha,emisor,receptor,total,risk,estado,xml_content=
   except Exception: pass
 def init():
  c=db();c.execute('CREATE TABLE IF NOT EXISTS users(username TEXT PRIMARY KEY,password TEXT)');c.execute('CREATE TABLE IF NOT EXISTS invoices(uuid TEXT PRIMARY KEY,fecha TEXT,emisor TEXT,receptor TEXT,rfc_emisor TEXT DEFAULT "",rfc_receptor TEXT DEFAULT "",total REAL,risk TEXT,estado TEXT DEFAULT "Pendiente")');
- for col in ('rfc_emisor','rfc_receptor','estado','xml_content','xml_source'):
+ for col in ('rfc_emisor','rfc_receptor','estado','xml_content','xml_source','validation_status','validation_detail','sat_status'):
   try: c.execute(f'ALTER TABLE invoices ADD COLUMN {col} TEXT DEFAULT ""')
   except sqlite3.OperationalError: pass
  c.execute('CREATE TABLE IF NOT EXISTS companies(id INTEGER PRIMARY KEY AUTOINCREMENT,username TEXT,name TEXT,rfc TEXT,created_at TEXT)');c.execute('INSERT OR IGNORE INTO companies(id,username,name,rfc,created_at) VALUES(1,?,?,?,?)',('admin','Empresa principal','',datetime.utcnow().isoformat()))
@@ -89,9 +89,15 @@ def import_xml(data,source):
   elif t=='Receptor': re=x.get('Nombre',x.get('Rfc',''));rr=x.get('Rfc','')
  if not uuid: raise ValueError('El XML no contiene UUID de Timbre Fiscal Digital')
  total=float(a.get('Total',0) or 0); fecha=a.get('Fecha',''); xml=data.decode('utf-8','replace')
+ checks=[]
+ if not a.get('Version'): checks.append('Falta Version')
+ if not a.get('Fecha'): checks.append('Falta Fecha')
+ if not er or not rr: checks.append('Falta RFC emisor/receptor')
+ if not any(n.tag.rsplit('}',1)[-1]=='TimbreFiscalDigital' for n in r.iter()): checks.append('Falta timbrado fiscal')
+ validation='Con observaciones' if checks else 'Válido estructuralmente'
  risk='Alto' if db().execute('SELECT 1 FROM efos WHERE rfc=?',(er,)).fetchone() else 'Normal'
  c=db(); existed=c.execute('SELECT 1 FROM invoices WHERE uuid=?',(uuid,)).fetchone()
- c.execute('INSERT OR REPLACE INTO invoices(uuid,fecha,emisor,receptor,rfc_emisor,rfc_receptor,total,risk,estado,xml_content,xml_source,company_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',(uuid,fecha,em,re,er,rr,total,risk,'Pendiente',xml,source,active_company_id()));c.commit();c.close();cloud_save_invoice(uuid,fecha,em,re,total,risk,'Pendiente',xml,source);audit('xml_import',f'{uuid} | {source} | '+('duplicado actualizado' if existed else 'nuevo'))
+ c.execute('INSERT OR REPLACE INTO invoices(uuid,fecha,emisor,receptor,rfc_emisor,rfc_receptor,total,risk,estado,xml_content,xml_source,company_id,validation_status,validation_detail,sat_status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(uuid,fecha,em,re,er,rr,total,('Alto' if checks else risk),'Pendiente',xml,source,active_company_id(),validation,'; '.join(checks),'No consultado'));c.commit();c.close();cloud_save_invoice(uuid,fecha,em,re,total,risk,'Pendiente',xml,source);audit('xml_import',f'{uuid} | {source} | '+('duplicado actualizado' if existed else 'nuevo'))
 def xml_payloads(upload):
  data=upload.read();name=(upload.filename or '').lower()
  if name.endswith('.zip'):
@@ -311,9 +317,22 @@ def efos():
     if p and p[0] and p[0].upper() not in ('RFC','R.F.C.'): c.execute('INSERT OR REPLACE INTO efos(rfc,nombre) VALUES(?,?)',(p[0],p[1] if len(p)>1 else ''))
    c.commit();c.execute('UPDATE invoices SET risk="Alto" WHERE rfc_emisor IN (SELECT rfc FROM efos)');c.commit();msg='Catálogo EFOS importado y cruzado.'
  return render_template('module.html',title='EFOS / 69-B',desc='Cruce de RFC contra catálogo importado.',msg=msg,rows=c.execute('SELECT i.* FROM invoices i JOIN efos e ON e.rfc=i.rfc_emisor').fetchall(),upload=True)
-@app.get('/cancellations')
+@app.route('/cancellations',methods=['GET','POST'])
 @auth
-def cancellations(): return render_template('module.html',title='Cancelaciones',desc='Comprobantes pendientes de validación oficial.',msg='La consulta SAT requiere e.firma.',rows=db().execute('SELECT * FROM invoices').fetchall(),upload=False)
+def cancellations():
+ c=db();msg=''
+ if request.method=='POST':
+  uuid=request.form.get('uuid','').strip();row=c.execute('SELECT xml_content FROM invoices WHERE uuid=? AND company_id=?',(uuid,active_company_id())).fetchone()
+  try:
+   if not row or not row['xml_content']: raise ValueError('CFDI no encontrado para la empresa activa')
+   from satcfdi.cfdi import CFDI
+   sat=sat_client(''); checker=getattr(sat,'status',None)
+   if not checker: raise RuntimeError('La versión instalada no expone consulta SAT de estatus')
+   result=checker(CFDI.from_string(row['xml_content'])); status=str(result)
+   c.execute('UPDATE invoices SET sat_status=? WHERE uuid=? AND company_id=?',(status,uuid,active_company_id()));c.commit();audit('sat_status',uuid);msg=f'Estatus SAT consultado: {status}'
+  except Exception as e: msg=f'No se pudo consultar el SAT: {e}'
+ rows=c.execute('SELECT * FROM invoices WHERE company_id=? ORDER BY fecha DESC',(active_company_id(),)).fetchall()
+ return render_template('cancellations.html',msg=msg,rows=rows)
 @app.get('/payments')
 @auth
 def payments(): return render_template('module.html',title='Complementos de pago',desc='Bandeja de complementos identificados.',msg='Carga XML tipo P para visualizar esta bandeja.',rows=db().execute('SELECT * FROM invoices').fetchall(),upload=False)
