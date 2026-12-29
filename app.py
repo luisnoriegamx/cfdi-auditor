@@ -9,7 +9,7 @@ from cryptography.fernet import Fernet,InvalidToken
 from flask import Flask,request,session,redirect,render_template,send_file,jsonify
 from datetime import date,datetime,timedelta
 from werkzeug.security import generate_password_hash,check_password_hash
-app=Flask(__name__);app.secret_key=os.getenv('CFDI_SECRET','change-me');app.config['SESSION_PERMANENT']=True;app.config['PERMANENT_SESSION_LIFETIME']=timedelta(days=365);app.config['SESSION_REFRESH_EACH_REQUEST']=True
+app=Flask(__name__);app.secret_key=os.getenv('CFDI_SECRET','change-me');app.config['SESSION_PERMANENT']=True;app.config['PERMANENT_SESSION_LIFETIME']=timedelta(days=365);app.config['SESSION_REFRESH_EACH_REQUEST']=True;app.config['SESSION_COOKIE_HTTPONLY']=True;app.config['SESSION_COOKIE_SAMESITE']='Lax';app.config['SESSION_COOKIE_SECURE']=os.getenv('COOKIE_SECURE','1')=='1'
 BASE=Path(__file__).resolve().parent
 DB=str(BASE/'cfdi_auditor.db')
 SUPABASE_URL=os.getenv('SUPABASE_URL','https://sfeewhvdsxaurmwutjrr.supabase.co').rstrip('/')
@@ -61,7 +61,10 @@ def cloud_save_invoice(uuid,fecha,emisor,receptor,total,risk,estado,xml_content=
   try: cloud_request('fiscalia_invoices','POST',{k:v for k,v in payload.items() if k not in ('xml_content','xml_source')})
   except Exception: pass
 def init():
- c=db();c.execute('CREATE TABLE IF NOT EXISTS users(username TEXT PRIMARY KEY,password TEXT)');c.execute('CREATE TABLE IF NOT EXISTS invoices(uuid TEXT PRIMARY KEY,fecha TEXT,emisor TEXT,receptor TEXT,rfc_emisor TEXT DEFAULT "",rfc_receptor TEXT DEFAULT "",total REAL,risk TEXT,estado TEXT DEFAULT "Pendiente")');
+ c=db();c.execute('CREATE TABLE IF NOT EXISTS users(username TEXT PRIMARY KEY,password TEXT,role TEXT DEFAULT "admin")');
+ try:c.execute('ALTER TABLE users ADD COLUMN role TEXT DEFAULT "user"')
+ except sqlite3.OperationalError:pass
+ c.execute('CREATE TABLE IF NOT EXISTS invoices(uuid TEXT PRIMARY KEY,fecha TEXT,emisor TEXT,receptor TEXT,rfc_emisor TEXT DEFAULT "",rfc_receptor TEXT DEFAULT "",total REAL,risk TEXT,estado TEXT DEFAULT "Pendiente")');
  for col in ('rfc_emisor','rfc_receptor','estado','xml_content','xml_source','validation_status','validation_detail','sat_status'):
   try: c.execute(f'ALTER TABLE invoices ADD COLUMN {col} TEXT DEFAULT ""')
   except sqlite3.OperationalError: pass
@@ -82,6 +85,12 @@ def audit(action,detail=''):
 def auth(f):
  @wraps(f)
  def w(*a,**k): return f(*a,**k) if session.get('u') else redirect('/login')
+ return w
+def admin_only(f):
+ @wraps(f)
+ def w(*a,**k):
+  row=db().execute('SELECT role FROM users WHERE username=?',(session.get('u',''),)).fetchone()
+  return f(*a,**k) if row and row['role']=='admin' else ('No autorizado',403)
  return w
 def import_xml(data,source):
  r=ET.fromstring(data);a=r.attrib;uuid='';em='';re='';er='';rr=''
@@ -255,6 +264,23 @@ def health():
  try: read_efirma(); result['efirma']=True
  except Exception: pass
  return jsonify(result)
+@app.route('/users',methods=['GET','POST'])
+@auth
+@admin_only
+def users():
+ c=db();msg=''
+ if request.method=='POST':
+  u=request.form.get('username','').strip();p=request.form.get('password','');role=request.form.get('role','user')
+  if u and p:c.execute('INSERT OR REPLACE INTO users(username,password,role) VALUES(?,?,?)',(u,generate_password_hash(p),role));c.commit();audit('user_save',u);msg='Usuario guardado.'
+ rows=c.execute('SELECT username,role FROM users ORDER BY username').fetchall();return render_template('users.html',rows=rows,msg=msg)
+@app.get('/reports')
+@auth
+def reports():
+ c=db();cid=active_company_id();summary=c.execute('SELECT COUNT(*) n,COALESCE(SUM(total),0) total,COALESCE(SUM(CASE WHEN risk="Alto" THEN 1 ELSE 0 END),0) high FROM invoices WHERE company_id=?',(cid,)).fetchone();by_month=c.execute("SELECT substr(fecha,1,7) month,COUNT(*) count,COALESCE(SUM(total),0) total FROM invoices WHERE company_id=? GROUP BY substr(fecha,1,7) ORDER BY month DESC",(cid,)).fetchall();return render_template('reports.html',summary=summary,months=by_month)
+@app.get('/api/summary')
+@auth
+def api_summary():
+ r=db().execute('SELECT COUNT(*) n,COALESCE(SUM(total),0) total,COALESCE(SUM(CASE WHEN risk="Alto" THEN 1 ELSE 0 END),0) high FROM invoices WHERE company_id=?',(active_company_id(),)).fetchone();return jsonify(dict(r))
 @app.route('/companies',methods=['GET','POST'])
 @auth
 def companies():
