@@ -322,7 +322,7 @@ def efos():
   if f:
    for line in f.stream.read().decode('utf-8-sig',errors='ignore').splitlines():
     p=[x.strip() for x in line.replace(';',',').split(',')]
-     if p and p[0] and p[0].upper() not in ('RFC','R.F.C.'): c.execute('INSERT OR REPLACE INTO efos(rfc,nombre,estatus,updated_at) VALUES(?,?,?,?)',(p[0],p[1] if len(p)>1 else '','Definitivo',datetime.utcnow().isoformat()))
+    if p and p[0] and p[0].upper() not in ('RFC','R.F.C.'): c.execute('INSERT OR REPLACE INTO efos(rfc,nombre,estatus,updated_at) VALUES(?,?,?,?)',(p[0],p[1] if len(p)>1 else '','Definitivo',datetime.utcnow().isoformat()))
    c.commit();c.execute('UPDATE invoices SET risk="Alto" WHERE rfc_emisor IN (SELECT rfc FROM efos)');c.commit();msg='Catálogo EFOS importado y cruzado.'
  return render_template('module.html',title='EFOS / 69-B',desc='Cruce de RFC contra catálogo importado.',msg=msg,rows=c.execute('SELECT i.* FROM invoices i JOIN efos e ON e.rfc=i.rfc_emisor').fetchall(),upload=True)
 @app.post('/efos/sync')
