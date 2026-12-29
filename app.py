@@ -1,4 +1,4 @@
-import os,sqlite3,io,csv,zipfile,base64,hashlib,time,xml.etree.ElementTree as ET,requests
+import os,sqlite3,io,csv,zipfile,base64,hashlib,time,threading,xml.etree.ElementTree as ET,requests
 from functools import wraps
 from datetime import datetime
 from pathlib import Path
@@ -16,6 +16,7 @@ SUPABASE_URL=os.getenv('SUPABASE_URL','https://sfeewhvdsxaurmwutjrr.supabase.co'
 SUPABASE_KEY=os.getenv('SUPABASE_KEY','')
 CERT_DIR=BASE/'private_efirma';CERT_DIR.mkdir(exist_ok=True)
 EFIRMA_TTL=900
+MONITORS=set(); MONITORS_LOCK=threading.Lock()
 def vault():
  return Fernet(base64.urlsafe_b64encode(hashlib.sha256(os.getenv('CFDI_SECRET','change-me').encode()).digest()))
 def purge_efirma():
@@ -97,6 +98,23 @@ def download_sat_packages(sat,status):
     if name.lower().endswith('.xml'):
      import_xml(z.read(name),name);total+=1
  return total
+def start_sat_monitor(request_id):
+ with MONITORS_LOCK:
+  if request_id in MONITORS:return
+  MONITORS.add(request_id)
+ def worker():
+  try:
+   from satcfdi.pacs.sat import EstadoSolicitud
+   for _ in range(180):
+    try:
+     sat=sat_client(''); status=sat.recover_comprobante_status(request_id); state=status.get('EstadoSolicitud'); updated=datetime.utcnow().isoformat(); conn=db(); conn.execute('UPDATE sat_requests SET state=?,updated_at=? WHERE folio=?',(str(state),updated,request_id)); conn.commit(); conn.close(); cloud_update_request(request_id,str(state),updated)
+     if state==EstadoSolicitud.TERMINADA: download_sat_packages(sat,status); break
+     if state in (EstadoSolicitud.ERROR,EstadoSolicitud.RECHAZADA,EstadoSolicitud.VENCIDA): break
+    except Exception: pass
+    time.sleep(60)
+  finally:
+   with MONITORS_LOCK: MONITORS.discard(request_id)
+ threading.Thread(target=worker,daemon=True,name='sat-monitor-'+request_id[:8]).start()
 @app.before_request
 def ready():
  init(); purge_efirma()
@@ -159,6 +177,7 @@ def sat_download():
    status=sat.recover_comprobante_status(response['IdSolicitud']); now=datetime.utcnow().isoformat(); state=status.get('EstadoSolicitud'); folio=response['IdSolicitud']
    conn=db(); conn.execute('INSERT INTO sat_requests(folio,mode,start,end,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?)',(folio,mode,start.isoformat(),end.isoformat(),str(state),now,now)); conn.commit(); conn.close(); cloud_save_request(folio,mode,start.isoformat(),end.isoformat(),str(state),now,now)
    session['sat_last_request']=folio
+   start_sat_monitor(folio)
    result=f"Solicitud creada: {folio} · Estado: {state}"
    if state==EstadoSolicitud.TERMINADA: result += f" · XML importados: {download_sat_packages(sat,status)}"
    else: result += ' · La app consultará automáticamente hasta que termine.'
@@ -175,6 +194,7 @@ def sat_status():
   updated=datetime.utcnow().isoformat(); conn=db(); conn.execute('UPDATE sat_requests SET state=?,updated_at=? WHERE folio=?',(str(state),updated,request_id)); conn.commit(); conn.close(); cloud_update_request(request_id,str(state),updated)
   payload={'ok':True,'state':state,'message':{1:'Aceptada',2:'En proceso',3:'Terminada',4:'Error',5:'Rechazada',6:'Vencida'}.get(state,str(state))}
   if state==EstadoSolicitud.TERMINADA: payload['imported']=download_sat_packages(sat,status)
+  elif state in (EstadoSolicitud.ACEPTADA,EstadoSolicitud.EN_PROCESO): start_sat_monitor(request_id)
   return jsonify(payload)
  except Exception as e: return jsonify(ok=False,error=str(e)),400
 @app.get('/sat-history')
